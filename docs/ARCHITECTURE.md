@@ -54,7 +54,7 @@ Rules that keep it extensible:
   the server supports it.
 - Retries transient failures with exponential backoff (max 3).
 - Skips files that already exist with the expected size.
-- Filenames from a template, default `{channel}/{date} - {title}.{ext}`.
+- Filenames from a template, default `{channel}/{date} - {title} - {first 4 performers} ({quality}).{ext}`, e.g. `Sex And Submission/2026-08-28 - Title - Iris Leon, Codey Steele (4K).mp4`. Long titles are shortened to keep names under 200 characters.
 
 ## Being a good citizen
 

@@ -68,3 +68,35 @@ def test_non_retryable_error_fails(tmp_path):
     job = dm.enqueue(_opt(1), tmp_path)
     assert dm.wait_idle(5)
     assert job.state is State.FAILED
+
+
+def _named(performers=(), quality="4K", title="You're Not the Boss of Me"):
+    from datetime import date
+
+    v = Video("1", title, "", channel="Sex And Submission", released=date(2026, 8, 28),
+              performers=performers)
+    return DownloadOption(v, "https://x.invalid/f", quality=quality)
+
+
+def test_filename_has_performers_and_quality(tmp_path):
+    opt = _named(("Iris Leon", "Codey Steele"))
+    assert build_target(tmp_path, opt).relative_to(tmp_path).as_posix() == (
+        "Sex And Submission/2026-08-28 - You're Not the Boss of Me"
+        " - Iris Leon, Codey Steele (4K).mp4"
+    )
+
+
+def test_filename_caps_performers_at_four(tmp_path):
+    opt = _named(("A", "B", "C", "D", "E"), quality="1080p")
+    assert build_target(tmp_path, opt).name.endswith(" - A, B, C, D (1080p).mp4")
+
+
+def test_filename_without_performers_or_quality(tmp_path):
+    assert build_target(tmp_path, _named((), "")).name == (
+        "2026-08-28 - You're Not the Boss of Me.mp4"
+    )
+
+
+def test_long_filename_is_shortened_keeping_the_end(tmp_path):
+    name = build_target(tmp_path, _named(("Iris Leon",), title="x" * 300)).name
+    assert len(name) <= 200 and name.endswith(" - Iris Leon (4K).mp4")
