@@ -1,0 +1,103 @@
+"""Kink adapter tests against trimmed, sanitized copies of real pages."""
+
+from datetime import date
+from pathlib import Path
+
+import httpx
+import pytest
+
+from lowerfloor.core.downloads import pick_option
+from lowerfloor.core.models import SearchQuery, Video
+from lowerfloor.core.site import AuthError
+from lowerfloor.sites.kink import KinkClient, channel_slug, parse_listing, parse_shoot
+
+FIX = Path(__file__).parent / "fixtures"
+LISTING = (FIX / "listing.html").read_text()
+SHOOT = (FIX / "shoot.html").read_text()
+
+
+def test_parse_listing_cards_and_pages():
+    page = parse_listing(LISTING)
+    assert len(page.videos) == 3
+    v = page.videos[0]
+    assert v.id == "108512"
+    assert v.title == "I Want More…Anal"
+    assert v.channel == "Sex And Submission"
+    assert v.released == date(2026, 11, 20)
+    assert v.performers == ("Iris Leon", "Codey Steele")
+    assert v.url == "https://www.kink.com/shoot/108512"
+    assert page.total_pages == 8
+
+
+def test_parse_shoot_metadata_and_downloads():
+    video, opts = parse_shoot(SHOOT, "108512")
+    assert video.title == "I Want More…Anal"
+    assert video.channel == "Sex And Submission"
+    assert video.released == date(2026, 11, 20)
+    assert video.performers == ("Iris Leon", "Codey Steele")
+    assert "rope-bondage" in video.tags
+    assert [o.quality for o in opts] == ["4K", "1080p", "720p", "480p"]
+    assert opts[1].url == "https://www.kink.com/shoot/108512/download?filename=108512_shoot_high.mp4"
+    assert opts[1].extra_headers["Referer"] == "https://www.kink.com/shoot/108512"
+
+
+def test_shoot_without_downloads_means_not_entitled():
+    with pytest.raises(AuthError):
+        parse_shoot("<html><h1>x</h1></html>", "1")
+
+
+def test_pick_quality_prefers_then_falls_back():
+    _, opts = parse_shoot(SHOOT, "108512")
+    assert pick_option(opts).quality == "4K"
+    assert pick_option(opts, "720p").quality == "720p"
+    assert pick_option(opts[:2], "480p").quality == "1080p"  # nothing lower: lowest offered
+    assert pick_option([], "720p") is None
+
+
+def test_channel_slug():
+    assert channel_slug("Sex and Submission") == "sexandsubmission"
+
+
+def _client(handler):
+    c = KinkClient(min_interval=0)
+    c.http = httpx.Client(base_url=c.base_url, transport=httpx.MockTransport(handler))
+    c.http.cookies.set("kinky.sess", "test", domain="www.kink.com")
+    return c
+
+
+def test_search_builds_listing_url():
+    seen = []
+
+    def handler(req):
+        seen.append(req.url)
+        return httpx.Response(200, text=LISTING)
+
+    c = _client(handler)
+    c.search(SearchQuery(text="anal", channel="Sex and Submission", page=2))
+    url = seen[0]
+    assert url.path == "/shoots"
+    assert url.params["channelIds"] == "sexandsubmission"
+    assert url.params["q"] == "anal"
+    assert url.params["page"] == "2"
+    assert url.params["sort"] == "published"
+
+
+def test_search_by_model_url_uses_model_page():
+    seen = []
+    c = _client(lambda req: seen.append(req.url) or httpx.Response(200, text=LISTING))
+    c.search(SearchQuery(performer="https://www.kink.com/model/38571/Penny-Pax"))
+    assert seen[0].path == "/model/38571/Penny-Pax"
+
+
+def test_date_filter_applies_client_side():
+    c = _client(lambda req: httpx.Response(200, text=LISTING))
+    page = c.search(SearchQuery(date_from=date(2026, 11, 20)))
+    assert page.videos and all(v.released >= date(2026, 11, 20) for v in page.videos)
+
+
+def test_requires_session():
+    c = KinkClient(min_interval=0)
+    with pytest.raises(AuthError):
+        c.search(SearchQuery())
+    with pytest.raises(AuthError):
+        c.download_options(Video("1", "t", ""))

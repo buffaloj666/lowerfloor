@@ -10,6 +10,7 @@ dependencies = [
     "keyring>=25",
     "browser-cookie3>=0.19",
     "platformdirs>=4",
+    "selectolax>=1.0.2",
 ]
 
 [project.scripts]

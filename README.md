@@ -9,5 +9,7 @@ authenticated download links. No DRM or paywall circumvention.
 
 ```bash
 uv sync
-uv run lowerfloor
+uv run lowerfloor              # sign in to the site in Firefox first, then
+                               # Account > Use browser session > Firefox
+uv run lowerfloor --site demo  # offline fake catalog
 ```
