@@ -277,9 +277,16 @@ def save_debug_page(text: str) -> Path:
 
 
 def _filter_dates(page: SearchPage, q: SearchQuery) -> SearchPage:
-    """Listings don't take a date range, so filter the page we got."""
+    """Listings don't take a date range, so filter the page we got.
+
+    Both /shoots (sort=published) and model pages list newest first, so once a
+    page reaches shoots older than the start date, every later page is older
+    still and there is nothing more to fetch.
+    """
     if not (q.date_from or q.date_to):
         return page
+    dates = [v.released for v in page.videos if v.released]
+    past_start = bool(q.date_from and dates and min(dates) < q.date_from)
     keep = [
         v
         for v in page.videos
@@ -288,5 +295,5 @@ def _filter_dates(page: SearchPage, q: SearchQuery) -> SearchPage:
         and (not q.date_to or v.released <= q.date_to)
     ]
     return SearchPage(
-        keep, page.page, page.total_pages, page.note, page.last_page, page.raw_ids
+        keep, page.page, page.total_pages, page.note, page.last_page or past_start, page.raw_ids
     )
