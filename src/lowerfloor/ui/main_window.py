@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QDate, QObject, QSettings, Qt, Signal
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDateEdit,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTableView,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core import auth
+from ..core.downloads import DownloadManager, Job
+from ..core.models import SearchPage, SearchQuery
+from ..core.site import SiteClient
+from .results_model import ResultsModel
+from .workers import run_async
+
+
+class _JobBridge(QObject):
+    """Moves DownloadManager callbacks (worker threads) onto the GUI thread."""
+
+    updated = Signal(object)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, site: SiteClient) -> None:
+        super().__init__()
+        self.site = site
+        self.settings = QSettings("LowerFloor", "LowerFloor")
+        self.setWindowTitle(f"LowerFloor - {site.name}")
+        self.resize(1200, 800)
+
+        self.bridge = _JobBridge()
+        self.bridge.updated.connect(self._on_job_update)
+        self.downloads = DownloadManager(
+            site.http,
+            max_concurrent=int(self.settings.value("max_concurrent", 2)),
+            on_update=self.bridge.updated.emit,
+        )
+        self._job_rows: dict[int, int] = {}
+        self._query = SearchQuery()
+        self._page: SearchPage | None = None
+        self._tasks = []  # keep references to running tasks
+
+        self._build_menu()
+        self._build_ui()
+        self._set_status("Not signed in")
+
+    # -- layout -----------------------------------------------------------
+    def _build_menu(self) -> None:
+        m = self.menuBar().addMenu("&Account")
+        sign_in = QAction("Sign in with password…", self)
+        sign_in.triggered.connect(self._sign_in)
+        m.addAction(sign_in)
+        cookies = m.addMenu("Use browser session")
+        for b in auth.BROWSERS:
+            act = QAction(b.capitalize(), self)
+            act.triggered.connect(lambda _=False, b=b: self._import_browser(b))
+            cookies.addAction(act)
+        imp = QAction("Import cookies.txt…", self)
+        imp.triggered.connect(self._import_cookie_file)
+        m.addAction(imp)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root = QVBoxLayout(central)
+
+        # Search panel
+        box = QGroupBox("Search")
+        form = QFormLayout(box)
+        self.q_text = QLineEdit(placeholderText="Title keywords")
+        self.q_channel = QLineEdit(placeholderText="Channel / series")
+        self.q_performer = QLineEdit(placeholderText="Performer name")
+        self.q_tags = QLineEdit(placeholderText="Comma-separated tags")
+        dates = QHBoxLayout()
+        self.use_dates = QCheckBox("Between")
+        self.d_from = QDateEdit(QDate.currentDate().addYears(-1), calendarPopup=True)
+        self.d_to = QDateEdit(QDate.currentDate(), calendarPopup=True)
+        for w in (self.use_dates, self.d_from, QLabel("and"), self.d_to):
+            dates.addWidget(w)
+        dates.addStretch()
+        form.addRow("Keywords", self.q_text)
+        form.addRow("Channel", self.q_channel)
+        form.addRow("Performer", self.q_performer)
+        form.addRow("Tags", self.q_tags)
+        form.addRow("Date posted", dates)
+        btns = QHBoxLayout()
+        self.search_btn = QPushButton("Search")
+        self.search_btn.setDefault(True)
+        self.search_btn.clicked.connect(lambda: self._search(page=1))
+        self.prev_btn = QPushButton("◀ Prev")
+        self.next_btn = QPushButton("Next ▶")
+        self.prev_btn.clicked.connect(lambda: self._search(page=self._query.page - 1))
+        self.next_btn.clicked.connect(lambda: self._search(page=self._query.page + 1))
+        self.page_lbl = QLabel("")
+        for w in (self.search_btn, self.prev_btn, self.next_btn, self.page_lbl):
+            btns.addWidget(w)
+        btns.addStretch()
+        form.addRow(btns)
+        for le in (self.q_text, self.q_channel, self.q_performer, self.q_tags):
+            le.returnPressed.connect(lambda: self._search(page=1))
+        root.addWidget(box)
+
+        # Results + queue
+        split = QSplitter(Qt.Vertical)
+        res = QWidget()
+        rl = QVBoxLayout(res)
+        rl.setContentsMargins(0, 0, 0, 0)
+        sel = QHBoxLayout()
+        all_btn, none_btn = QPushButton("Select all"), QPushButton("Select none")
+        sel.addWidget(all_btn)
+        sel.addWidget(none_btn)
+        sel.addStretch()
+        rl.addLayout(sel)
+        self.results = ResultsModel()
+        all_btn.clicked.connect(lambda: self.results.set_all(True))
+        none_btn.clicked.connect(lambda: self.results.set_all(False))
+        self.table = QTableView()
+        self.table.setModel(self.results)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.setColumnWidth(0, 32)
+        rl.addWidget(self.table)
+        split.addWidget(res)
+
+        self.queue = QTableWidget(0, 3)
+        self.queue.setHorizontalHeaderLabels(["Title", "Status", "Progress"])
+        self.queue.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        split.addWidget(self.queue)
+        split.setSizes([500, 200])
+        root.addWidget(split, 1)
+
+        # Download bar
+        bar = QHBoxLayout()
+        self.dest = QLineEdit(
+            self.settings.value("destination", str(Path.home() / "Downloads" / "LowerFloor"))
+        )
+        browse = QToolButton(text="…")
+        browse.clicked.connect(self._pick_dest)
+        self.conc = QSpinBox(minimum=1, maximum=8, value=self.downloads.max_concurrent)
+        self.conc.valueChanged.connect(self._set_concurrency)
+        self.dl_btn = QPushButton("Download selected")
+        self.dl_btn.clicked.connect(self._download_selected)
+        for w in (QLabel("Save to"), self.dest, browse, QLabel("Simultaneous"), self.conc,
+                  self.dl_btn):
+            bar.addWidget(w)
+        root.addLayout(bar)
+
+        self.setCentralWidget(central)
+        self._update_paging()
+
+    # -- auth -------------------------------------------------------------
+    def _sign_in(self) -> None:
+        user, ok = QInputDialog.getText(self, "Sign in", "Username or email:",
+                                        text=self.settings.value("username", ""))
+        if not ok or not user:
+            return
+        saved = auth.load_password(self.site.name, user) or ""
+        pw, ok = QInputDialog.getText(self, "Sign in", "Password:", QLineEdit.Password, saved)
+        if not ok:
+            return
+
+        def done(_):
+            self.settings.setValue("username", user)
+            if QMessageBox.question(self, "Remember", "Save password in the system keyring?") \
+                    == QMessageBox.Yes:
+                auth.save_password(self.site.name, user, pw)
+            self._set_status(f"Signed in as {user}")
+
+        self._bg(lambda: self.site.login(user, pw), done)
+
+    def _import_browser(self, browser: str) -> None:
+        domain = getattr(self.site, "cookie_domain", "")
+
+        def load():
+            jar = auth.cookies_from_browser(browser, domain)
+            self.site.use_cookies(jar)
+            return len(list(jar))
+
+        self._bg(load, lambda n: self._set_status(f"Loaded {n} cookies from {browser}"))
+
+    def _import_cookie_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "cookies.txt", "", "Cookies (*.txt)")
+        if not path:
+            return
+        jar = auth.cookies_from_file(path, getattr(self.site, "cookie_domain", None))
+        self.site.use_cookies(jar)
+        self._set_status(f"Loaded {len(list(jar))} cookies from file")
+
+    # -- search -----------------------------------------------------------
+    def _search(self, page: int) -> None:
+        tags = tuple(t.strip() for t in self.q_tags.text().split(",") if t.strip())
+        self._query = SearchQuery(
+            text=self.q_text.text().strip(),
+            channel=self.q_channel.text().strip() or None,
+            performer=self.q_performer.text().strip() or None,
+            tags=tags,
+            date_from=self.d_from.date().toPython() if self.use_dates.isChecked() else None,
+            date_to=self.d_to.date().toPython() if self.use_dates.isChecked() else None,
+            page=max(1, page),
+        )
+        self.search_btn.setEnabled(False)
+        self._set_status("Searching…")
+        q = self._query
+
+        def done(page: SearchPage):
+            self._page = page
+            self.results.set_videos(page.videos)
+            self.search_btn.setEnabled(True)
+            self._update_paging()
+            self._set_status(f"{len(page.videos)} results on this page")
+
+        self._bg(lambda: self.site.search(q), done, lambda: self.search_btn.setEnabled(True))
+
+    def _update_paging(self) -> None:
+        p = self._page
+        self.prev_btn.setEnabled(bool(p and p.page > 1))
+        self.next_btn.setEnabled(bool(p and (p.total_pages is None or p.page < p.total_pages)))
+        if p:
+            total = f" of {p.total_pages}" if p.total_pages else ""
+            self.page_lbl.setText(f"Page {p.page}{total}")
+
+    # -- downloads --------------------------------------------------------
+    def _pick_dest(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Download folder", self.dest.text())
+        if d:
+            self.dest.setText(d)
+
+    def _set_concurrency(self, n: int) -> None:
+        self.downloads.max_concurrent = n
+        self.settings.setValue("max_concurrent", n)
+
+    def _download_selected(self) -> None:
+        videos = self.results.checked_videos()
+        if not videos:
+            self._set_status("Tick some videos first")
+            return
+        dest = Path(self.dest.text()).expanduser()
+        self.settings.setValue("destination", str(dest))
+
+        def resolve():
+            # Pick the first (best) option the site offers for each video.
+            return [opts[0] for v in videos if (opts := self.site.download_options(v))]
+
+        def done(options):
+            for opt in options:
+                self.downloads.enqueue(opt, dest)
+            self._set_status(f"Queued {len(options)} downloads")
+
+        self._set_status("Finding download links…")
+        self._bg(resolve, done)
+
+    def _on_job_update(self, job: Job) -> None:
+        row = self._job_rows.get(job.id)
+        if row is None:
+            row = self.queue.rowCount()
+            self.queue.insertRow(row)
+            self._job_rows[job.id] = row
+            self.queue.setItem(row, 0, QTableWidgetItem(job.target.name))
+            self.queue.setCellWidget(row, 2, QProgressBar())
+        status = job.state.value + (f": {job.error}" if job.error else "")
+        self.queue.setItem(row, 1, QTableWidgetItem(status))
+        bar: QProgressBar = self.queue.cellWidget(row, 2)
+        if job.total:
+            bar.setRange(0, 1000)
+            bar.setValue(int(1000 * job.received / job.total))
+        elif job.state.name in ("DONE", "SKIPPED"):
+            bar.setRange(0, 1)
+            bar.setValue(1)
+
+    # -- helpers ----------------------------------------------------------
+    def _bg(self, fn, on_done, on_fail_extra=None) -> None:
+        def fail(msg: str):
+            if on_fail_extra:
+                on_fail_extra()
+            self._set_status("Error")
+            QMessageBox.warning(self, "Error", msg)
+
+        task = run_async(fn, on_done, fail)
+        self._tasks.append(task)
+        task.signals.done.connect(lambda *_: self._tasks.remove(task))
+        task.signals.failed.connect(lambda *_: self._tasks.remove(task))
+
+    def _set_status(self, text: str) -> None:
+        self.statusBar().showMessage(text)

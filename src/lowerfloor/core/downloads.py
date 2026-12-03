@@ -1,0 +1,205 @@
+"""Generic download queue with a live-adjustable concurrency limit.
+
+Knows nothing about any particular site: it streams an authenticated URL to
+disk using the httpx client (and therefore cookies) the site adapter provides.
+"""
+
+from __future__ import annotations
+
+import enum
+import re
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from itertools import count
+from pathlib import Path
+
+import httpx
+
+from .models import DownloadOption
+
+CHUNK = 1024 * 256
+DEFAULT_TEMPLATE = "{channel}/{date} - {title}.{ext}"
+RETRY_STATUSES = (429, 500, 502, 503, 504)
+
+
+class State(enum.Enum):
+    QUEUED = "Queued"
+    RUNNING = "Downloading"
+    DONE = "Done"
+    SKIPPED = "Already exists"
+    FAILED = "Failed"
+    CANCELLED = "Cancelled"
+
+
+@dataclass
+class Job:
+    id: int
+    option: DownloadOption
+    target: Path
+    state: State = State.QUEUED
+    received: int = 0
+    total: int | None = None
+    error: str = ""
+    _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+
+Listener = Callable[[Job], None]
+
+_BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def safe_name(s: str) -> str:
+    return _BAD.sub("_", s).strip(" .")[:150] or "untitled"
+
+
+def build_target(dest: Path, opt: DownloadOption, template: str = DEFAULT_TEMPLATE) -> Path:
+    v = opt.video
+    fields = {
+        "channel": safe_name(v.channel or "Unknown"),
+        "date": v.released.isoformat() if v.released else "undated",
+        "title": safe_name(v.title),
+        "id": safe_name(v.id),
+        "quality": safe_name(opt.quality or "default"),
+        "ext": opt.extension.lstrip("."),
+    }
+    return dest / template.format(**fields)
+
+
+class DownloadManager:
+    def __init__(
+        self,
+        client: httpx.Client,
+        max_concurrent: int = 2,
+        retries: int = 3,
+        on_update: Listener | None = None,
+    ) -> None:
+        self.client = client
+        self._max = max(1, max_concurrent)
+        self.retries = retries
+        self.on_update = on_update or (lambda job: None)
+        self._queue: deque[Job] = deque()
+        self._active: set[int] = set()
+        self._jobs: dict[int, Job] = {}
+        self._ids = count(1)
+        self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+
+    # -- public API -------------------------------------------------------
+    @property
+    def max_concurrent(self) -> int:
+        return self._max
+
+    @max_concurrent.setter
+    def max_concurrent(self, n: int) -> None:
+        with self._lock:
+            self._max = max(1, n)
+        self._pump()
+
+    def enqueue(self, opt: DownloadOption, dest: Path, template: str = DEFAULT_TEMPLATE) -> Job:
+        job = Job(next(self._ids), opt, build_target(dest, opt, template))
+        with self._lock:
+            self._jobs[job.id] = job
+            self._queue.append(job)
+        self.on_update(job)
+        self._pump()
+        return job
+
+    def cancel(self, job_id: int) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job and job.state is State.QUEUED:
+                self._queue.remove(job)
+                job.state = State.CANCELLED
+            elif job:
+                job.cancel()
+        if job:
+            self.on_update(job)
+
+    def jobs(self) -> list[Job]:
+        with self._lock:
+            return list(self._jobs.values())
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        with self._idle:
+            return self._idle.wait_for(lambda: not self._queue and not self._active, timeout)
+
+    # -- internals --------------------------------------------------------
+    def _pump(self) -> None:
+        with self._lock:
+            while self._queue and len(self._active) < self._max:
+                job = self._queue.popleft()
+                self._active.add(job.id)
+                threading.Thread(target=self._run, args=(job,), daemon=True).start()
+
+    def _run(self, job: Job) -> None:
+        try:
+            self._download(job)
+        except Exception as e:  # noqa: BLE001 - surface any failure to the UI
+            job.state, job.error = State.FAILED, str(e)
+        finally:
+            self.on_update(job)
+            with self._lock:
+                self._active.discard(job.id)
+                self._idle.notify_all()
+            self._pump()
+
+    def _download(self, job: Job) -> None:
+        opt = job.option
+        target = job.target
+        if target.exists() and (opt.size_bytes is None or target.stat().st_size == opt.size_bytes):
+            job.state = State.SKIPPED
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(target.name + ".part")
+        job.state = State.RUNNING
+        self.on_update(job)
+
+        for attempt in range(self.retries + 1):
+            try:
+                self._stream(job, part)
+                break
+            except (httpx.TransportError, httpx.HTTPStatusError) as e:
+                status = getattr(getattr(e, "response", None), "status_code", 0)
+                retryable = isinstance(e, httpx.TransportError) or status in RETRY_STATUSES
+                if attempt >= self.retries or not retryable or job._cancel.is_set():
+                    raise
+                time.sleep(2**attempt)
+        if job._cancel.is_set():
+            job.state = State.CANCELLED
+            return
+        part.replace(target)
+        job.state = State.DONE
+
+    def _stream(self, job: Job, part: Path) -> None:
+        headers = dict(job.option.extra_headers)
+        have = part.stat().st_size if part.exists() else 0
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        with self.client.stream("GET", job.option.url, headers=headers) as r:
+            if r.status_code == 416:  # already complete
+                job.received = job.total = have
+                return
+            r.raise_for_status()
+            resumed = r.status_code == 206
+            if not resumed:
+                have = 0
+            length = r.headers.get("Content-Length")
+            job.total = (int(length) + have) if length else job.option.size_bytes
+            job.received = have
+            last = 0.0
+            with open(part, "ab" if resumed else "wb") as f:
+                for chunk in r.iter_bytes(CHUNK):
+                    if job._cancel.is_set():
+                        return
+                    f.write(chunk)
+                    job.received += len(chunk)
+                    now = time.monotonic()
+                    if now - last > 0.25:
+                        last = now
+                        self.on_update(job)
