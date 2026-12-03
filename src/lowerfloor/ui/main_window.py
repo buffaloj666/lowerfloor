@@ -242,6 +242,10 @@ class MainWindow(QMainWindow):
             self.search_btn.setEnabled(True)
             self._update_paging()
             self._set_status(f"{len(page.videos)} results on this page")
+            if page.note:
+                box = QMessageBox(QMessageBox.Information, "Search", page.note, parent=self)
+                box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                box.exec()
 
         self._bg(lambda: self.site.search(q), done, lambda: self.search_btn.setEnabled(True))
 

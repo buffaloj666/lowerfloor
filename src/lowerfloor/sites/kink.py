@@ -19,6 +19,7 @@ import html
 import json
 import re
 from datetime import date, datetime
+from pathlib import Path
 from urllib.parse import urljoin
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
@@ -184,7 +185,27 @@ class KinkClient(SiteClient):
             resp = self.get("/shoots", params=params)
         resp.raise_for_status()
         result = parse_listing(resp.text, query.page)
+        if not result.videos:
+            result = SearchPage([], query.page, query.page, self._diagnose(resp))
         return _filter_dates(result, query)
+
+    def _diagnose(self, resp) -> str:
+        """Explain an empty result page and save a sanitized copy for debugging."""
+        title = _text(LexborHTMLParser(resp.text).css_first("title")) or "(no title)"
+        names = sorted({c.name for c in self.http.cookies.jar})
+        path = save_debug_page(resp.text)
+        hops = " -> ".join(str(r.status_code) for r in resp.history)
+        return (
+            "No results found on that page.\n\n"
+            f"Requested: {resp.request.url}\n"
+            f"Final URL: {resp.url}\n"
+            f"HTTP status: {resp.status_code}" + (f" (after redirects {hops})" if hops else "")
+            + f"\nContent type: {resp.headers.get('content-type', '?')}\n"
+            f"Page title: {title}\n"
+            f"Page size: {len(resp.text):,} characters\n"
+            f"Cookies sent: {', '.join(names) or 'none'}\n\n"
+            f"A copy of the page with personal data removed was saved to:\n{path}"
+        )
 
     def download_options(self, video: Video) -> list[DownloadOption]:
         self._require_session()
@@ -192,6 +213,43 @@ class KinkClient(SiteClient):
         resp.raise_for_status()
         _, options = parse_shoot(resp.text, video.id)
         return options
+
+
+_SECRETS = [
+    (re.compile(r"token=[0-9a-zA-Z]+"), "token=REDACTED"),
+    (re.compile(r"([?&](?:amp;)?s=)[0-9a-f]{16,}"), r"\1sig"),
+    (re.compile(r'(csrf[-_a-zA-Z]*["\']?\s*[:=]\s*["\'])[^"\']+', re.I), r"\1REDACTED"),
+    (re.compile(r'(name="csrf[-_a-z]*"\s+content=")[^"]+', re.I), r"\1REDACTED"),
+    (re.compile(r'("?member_?id"?\s*[:=]\s*"?)\d+', re.I), r"\g<1>0"),
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "email@redacted"),
+    (re.compile(r'("k"\s*:\s*")[0-9a-f]+'), r"\1REDACTED"),
+]
+
+
+_CSRF_VALUE = re.compile(
+    r'csrf[^<>]{0,60}?(?:content|value)="([^"]{8,})"'  # <meta/input ... content|value="...">
+    r'|csrf[-_a-z]*["\']?\s*[:=]\s*["\']([^"\']{8,})',  # csrf-token="..." or "_csrf":"..."
+    re.I,
+)
+
+
+def sanitize_html(text: str) -> str:
+    # Remove every copy of any CSRF token, wherever it appears.
+    for m in _CSRF_VALUE.finditer(text):
+        token = m.group(1) or m.group(2)
+        text = text.replace(token, "REDACTED")
+    for pattern, repl in _SECRETS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def save_debug_page(text: str) -> Path:
+    from platformdirs import user_cache_dir
+
+    path = Path(user_cache_dir("lowerfloor")) / "last-empty-page.html"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(sanitize_html(text), encoding="utf-8")
+    return path
 
 
 def _filter_dates(page: SearchPage, q: SearchQuery) -> SearchPage:

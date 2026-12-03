@@ -34,6 +34,7 @@ class SearchPage:
     videos: list[Video]
     page: int = 1
     total_pages: int | None = None
+    note: str = ""  # shown to the user, e.g. why a page came back empty
 
 
 @dataclass(frozen=True)

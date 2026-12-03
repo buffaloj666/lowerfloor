@@ -101,3 +101,28 @@ def test_requires_session():
         c.search(SearchQuery())
     with pytest.raises(AuthError):
         c.download_options(Video("1", "t", ""))
+
+
+def test_empty_page_explains_and_saves_sanitized_copy(tmp_path, monkeypatch):
+    import lowerfloor.sites.kink as kink
+
+    monkeypatch.setattr(kink, "save_debug_page", lambda text: (tmp_path / "p.html", text)[0])
+    page_html = '<html><title>Age check</title><meta name="csrf-token" content="abc"></html>'
+    c = _client(lambda req: httpx.Response(200, text=page_html))
+    page = c.search(SearchQuery(channel="Sex and Submission"))
+    assert page.videos == []
+    assert "Age check" in page.note
+    assert "kinky.sess" in page.note
+    assert "HTTP status: 200" in page.note
+
+
+def test_sanitize_html_removes_secrets():
+    from lowerfloor.sites.kink import sanitize_html
+
+    raw = (
+        '<meta name="csrf-token" content="SECRET1"> "_csrf":"SECRET2" memberId: 100439165 '
+        "x.mp4?nva=1&token=abc123 a@b.com img.png?w=4&s=0123456789abcdef0123"
+    )
+    out = sanitize_html(raw)
+    for secret in ("SECRET1", "SECRET2", "100439165", "abc123", "a@b.com", "0123456789abcdef0123"):
+        assert secret not in out
