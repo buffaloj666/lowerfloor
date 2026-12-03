@@ -23,6 +23,17 @@ class ResultsModel(QAbstractTableModel):
         self._checked.clear()
         self.endResetModel()
 
+    def append_videos(self, videos: list[Video]) -> int:
+        """Add videos not already listed, keeping existing checkmarks. Returns how many."""
+        known = {v.id for v in self._videos}
+        new = [v for v in videos if v.id not in known]
+        if new:
+            start = len(self._videos)
+            self.beginInsertRows(_ROOT, start, start + len(new) - 1)
+            self._videos.extend(new)
+            self.endInsertRows()
+        return len(new)
+
     def checked_videos(self) -> list[Video]:
         return [v for v in self._videos if v.id in self._checked]
 
