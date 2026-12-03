@@ -21,7 +21,12 @@ import httpx
 from .models import DownloadOption
 
 CHUNK = 1024 * 256
-DEFAULT_TEMPLATE = "{channel}/{date} - {title}.{ext}"
+# e.g. "Sex And Submission/2026-08-28 - Title - Iris Leon, Codey Steele (4K).mp4"
+# {performers_part} and {quality_part} include their " - " / " (...)" wrapping and
+# are empty when unknown; {performers} and {quality} are the bare values.
+DEFAULT_TEMPLATE = "{channel}/{date} - {title}{performers_part}{quality_part}.{ext}"
+MAX_PERFORMERS = 4
+MAX_NAME = 200  # stay well under the common 255-byte filename limit
 RETRY_STATUSES = (429, 500, 502, 503, 504)
 
 
@@ -60,15 +65,27 @@ def safe_name(s: str) -> str:
 
 def build_target(dest: Path, opt: DownloadOption, template: str = DEFAULT_TEMPLATE) -> Path:
     v = opt.video
+    performers = safe_name(", ".join(v.performers[:MAX_PERFORMERS])) if v.performers else ""
+    quality = safe_name(opt.quality) if opt.quality else ""
     fields = {
         "channel": safe_name(v.channel or "Unknown"),
         "date": v.released.isoformat() if v.released else "undated",
         "title": safe_name(v.title),
         "id": safe_name(v.id),
-        "quality": safe_name(opt.quality or "default"),
+        "performers": performers,
+        "performers_part": f" - {performers}" if performers else "",
+        "quality": quality or "default",
+        "quality_part": f" ({quality})" if quality else "",
         "ext": opt.extension.lstrip("."),
     }
-    return dest / template.format(**fields)
+    rel = Path(template.format(**fields))
+    name = rel.name
+    if len(name) > MAX_NAME:
+        # Shorten the title, keeping the date, performers and quality intact.
+        over = len(name) - MAX_NAME
+        fields["title"] = fields["title"][: max(10, len(fields["title"]) - over - 1)] + "…"
+        rel = Path(template.format(**fields))
+    return dest / rel
 
 
 class DownloadManager:
