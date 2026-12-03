@@ -29,6 +29,11 @@ from ..core.site import AuthError, SiteClient, register
 
 BASE = "https://www.kink.com"
 SESSION_COOKIE = "kinky.sess"
+# Set by the site when you click "Enter Kink" on its adults-only notice. Firefox
+# keeps it only in memory, so it isn't in the profile we import from; we set it
+# for the user, who has already accepted that notice in their own browser.
+AGE_GATE_COOKIE = ("age_gate_accepted", "1")
+_AGE_GATE_MARKER = "modals-age-verification"
 _SHOOT_ID = re.compile(r"/shoot/(\d+)")
 
 # Best first. Keys are the site's "quality" values.
@@ -157,6 +162,18 @@ class KinkClient(SiteClient):
             "(or Import cookies.txt) after signing in to the site in your browser."
         )
 
+    def __init__(self, min_interval: float = 1.0) -> None:
+        super().__init__(min_interval)
+        self._accept_age_notice()
+
+    def _accept_age_notice(self) -> None:
+        name, value = AGE_GATE_COOKIE
+        self.http.cookies.set(name, value, domain="www.kink.com", path="/")
+
+    def use_cookies(self, jar) -> None:
+        super().use_cookies(jar)
+        self._accept_age_notice()
+
     def is_logged_in(self) -> bool:
         return any(c.name == SESSION_COOKIE for c in self.http.cookies.jar)
 
@@ -192,6 +209,8 @@ class KinkClient(SiteClient):
     def _diagnose(self, resp) -> str:
         """Explain an empty result page and save a sanitized copy for debugging."""
         title = _text(LexborHTMLParser(resp.text).css_first("title")) or "(no title)"
+        if _AGE_GATE_MARKER in resp.text:
+            title += " [the site's adults-only notice was shown instead of results]"
         names = sorted({c.name for c in self.http.cookies.jar})
         path = save_debug_page(resp.text)
         hops = " -> ".join(str(r.status_code) for r in resp.history)
@@ -220,6 +239,7 @@ _SECRETS = [
     (re.compile(r"([?&](?:amp;)?s=)[0-9a-f]{16,}"), r"\1sig"),
     (re.compile(r'(csrf[-_a-zA-Z]*["\']?\s*[:=]\s*["\'])[^"\']+', re.I), r"\1REDACTED"),
     (re.compile(r'(name="csrf[-_a-z]*"\s+content=")[^"]+', re.I), r"\1REDACTED"),
+    (re.compile(r'(data-(?:member|session|device|request)-id=")[^"]+'), r"\1REDACTED"),
     (re.compile(r'("?member_?id"?\s*[:=]\s*"?)\d+', re.I), r"\g<1>0"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "email@redacted"),
     (re.compile(r'("k"\s*:\s*")[0-9a-f]+'), r"\1REDACTED"),

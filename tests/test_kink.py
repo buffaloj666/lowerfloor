@@ -65,6 +65,25 @@ def _client(handler):
     return c
 
 
+def test_age_notice_cookie_is_sent():
+    from http.cookiejar import CookieJar
+
+    seen = []
+
+    def handler(req):
+        seen.append(req.headers.get("cookie", ""))
+        return httpx.Response(200, text=LISTING)
+
+    c = KinkClient(min_interval=0)
+    c.http = httpx.Client(
+        base_url=c.base_url, transport=httpx.MockTransport(handler), cookies=c.http.cookies
+    )
+    c.use_cookies(CookieJar())
+    c.http.cookies.set("kinky.sess", "test", domain="www.kink.com")
+    c.search(SearchQuery(channel="Sex and Submission"))
+    assert "age_gate_accepted=1" in seen[0]
+
+
 def test_search_builds_listing_url():
     seen = []
 
@@ -121,8 +140,10 @@ def test_sanitize_html_removes_secrets():
 
     raw = (
         '<meta name="csrf-token" content="SECRET1"> "_csrf":"SECRET2" memberId: 100439165 '
+        '<script data-member-id="100439166"> '
         "x.mp4?nva=1&token=abc123 a@b.com img.png?w=4&s=0123456789abcdef0123"
     )
     out = sanitize_html(raw)
-    for secret in ("SECRET1", "SECRET2", "100439165", "abc123", "a@b.com", "0123456789abcdef0123"):
+    secrets = ("SECRET1", "SECRET2", "100439165", "100439166", "abc123", "a@b.com")
+    for secret in (*secrets, "0123456789abcdef0123"):
         assert secret not in out
