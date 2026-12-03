@@ -66,11 +66,25 @@ Rules that keep it extensible:
 - The user should check the site's terms of service for rules about
   automated tools before relying on this.
 
-## What we need from the site (next step)
+## How the Kink adapter works
 
-We don't yet know the exact URLs and page structure for search, filters and
-download links. The quickest way to learn them is a capture from Josh's own
-logged-in browser session: in Firefox, open DevTools → Network, do a search,
-open a video page and click a download link, then *Save All As HAR*. Strip
-cookies/passwords before sharing (or share just the request URLs and a saved
-copy of the search and video pages). From that we write `sites/kink.py`.
+Worked out from pages the account owner saved from their own session
+(trimmed, sanitized copies live in `tests/fixtures/`).
+
+| Need | Where it comes from |
+|---|---|
+| Search / browse | `/shoots?q=…&channelIds=<slug>&sort=published&page=N` (channel slug is the name with spaces and punctuation removed, e.g. `sexandsubmission`) |
+| Browse a performer | `/model/<id>/<slug>?page=N` when the user pastes a model-page URL or ID; otherwise the name goes into `q` |
+| Tags | Added to `q` for now (no tag filter parameter confirmed yet) |
+| Date range | Filtered on our side, because listings don't take dates |
+| Result cards | `div.shoot-thumbnail`: title, performers, channel, date |
+| Page count | The `.pagination` links' `data-page` values |
+| Qualities + download link | Shoot page `#downloadOptions[data-downloads]`: 4K / 1080p / 720p / 480p, each with `/shoot/<id>/download?filename=<id>_shoot_<quality>.mp4` |
+| Tags and full metadata | Shoot page `data-setup` JSON |
+| Signed in? | The `kinky.sess` cookie from the user's browser |
+
+Password sign-in is not implemented yet (the login form hasn't been looked at).
+Use *Account → Use browser session* or *Import cookies.txt*.
+
+Never commit full saved pages or HAR files: they contain the account's session
+cookie, CSRF token and signed CDN links. `*.har` is git-ignored.

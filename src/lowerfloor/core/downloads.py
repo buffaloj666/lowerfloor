@@ -203,3 +203,26 @@ class DownloadManager:
                     if now - last > 0.25:
                         last = now
                         self.on_update(job)
+
+
+QUALITY_PREFS = ["Best available", "4K", "1080p", "720p", "480p"]
+
+
+def pick_option(
+    options: list[DownloadOption], pref: str = "Best available"
+) -> DownloadOption | None:
+    """Choose the preferred quality, else the next lower one, else the lowest offered.
+
+    `options` must be ordered best first (site adapters guarantee this).
+    """
+    if not options:
+        return None
+    if pref not in QUALITY_PREFS[1:]:
+        return options[0]
+    rank = {q.lower(): i for i, q in enumerate(QUALITY_PREFS[1:])}
+    want = rank[pref.lower()]
+    for opt in options:
+        r = rank.get(opt.quality.lower())
+        if r is not None and r >= want:
+            return opt
+    return options[-1]

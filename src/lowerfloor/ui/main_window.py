@@ -6,6 +6,7 @@ from PySide6.QtCore import QDate, QObject, QSettings, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDateEdit,
     QFileDialog,
     QFormLayout,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import auth
-from ..core.downloads import DownloadManager, Job
+from ..core.downloads import QUALITY_PREFS, DownloadManager, Job, pick_option
 from ..core.models import SearchPage, SearchQuery
 from ..core.site import SiteClient
 from .results_model import ResultsModel
@@ -91,7 +92,7 @@ class MainWindow(QMainWindow):
         form = QFormLayout(box)
         self.q_text = QLineEdit(placeholderText="Title keywords")
         self.q_channel = QLineEdit(placeholderText="Channel / series")
-        self.q_performer = QLineEdit(placeholderText="Performer name")
+        self.q_performer = QLineEdit(placeholderText="Performer name, or their model page URL")
         self.q_tags = QLineEdit(placeholderText="Comma-separated tags")
         dates = QHBoxLayout()
         self.use_dates = QCheckBox("Between")
@@ -162,10 +163,14 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self._pick_dest)
         self.conc = QSpinBox(minimum=1, maximum=8, value=self.downloads.max_concurrent)
         self.conc.valueChanged.connect(self._set_concurrency)
+        self.quality = QComboBox()
+        self.quality.addItems(QUALITY_PREFS)
+        self.quality.setCurrentText(self.settings.value("quality", QUALITY_PREFS[0]))
+        self.quality.currentTextChanged.connect(lambda q: self.settings.setValue("quality", q))
         self.dl_btn = QPushButton("Download selected")
         self.dl_btn.clicked.connect(self._download_selected)
         for w in (QLabel("Save to"), self.dest, browse, QLabel("Simultaneous"), self.conc,
-                  self.dl_btn):
+                  QLabel("Quality"), self.quality, self.dl_btn):
             bar.addWidget(w)
         root.addLayout(bar)
 
@@ -200,7 +205,11 @@ class MainWindow(QMainWindow):
             self.site.use_cookies(jar)
             return len(list(jar))
 
-        self._bg(load, lambda n: self._set_status(f"Loaded {n} cookies from {browser}"))
+        def done(n):
+            state = "signed in" if self.site.is_logged_in() else "no login cookie found"
+            self._set_status(f"Loaded {n} cookies from {browser} ({state})")
+
+        self._bg(load, done)
 
     def _import_cookie_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "cookies.txt", "", "Cookies (*.txt)")
@@ -208,7 +217,8 @@ class MainWindow(QMainWindow):
             return
         jar = auth.cookies_from_file(path, getattr(self.site, "cookie_domain", None))
         self.site.use_cookies(jar)
-        self._set_status(f"Loaded {len(list(jar))} cookies from file")
+        state = "signed in" if self.site.is_logged_in() else "no login cookie found"
+        self._set_status(f"Loaded {len(list(jar))} cookies from file ({state})")
 
     # -- search -----------------------------------------------------------
     def _search(self, page: int) -> None:
@@ -261,9 +271,12 @@ class MainWindow(QMainWindow):
         dest = Path(self.dest.text()).expanduser()
         self.settings.setValue("destination", str(dest))
 
+        pref = self.quality.currentText()
+
         def resolve():
-            # Pick the first (best) option the site offers for each video.
-            return [opts[0] for v in videos if (opts := self.site.download_options(v))]
+            # Fetches each shoot page in turn (paced by the site's rate limiter).
+            picked = (pick_option(self.site.download_options(v), pref) for v in videos)
+            return [o for o in picked if o]
 
         def done(options):
             for opt in options:
