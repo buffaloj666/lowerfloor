@@ -94,8 +94,9 @@ The first save may pop a KWallet prompt; allow it.
 
 The app can reuse your logged-in browser session instead of your password:
 
-- **Firefox**: read directly from your profile. Close Firefox first, or the
-  cookie database may be locked.
+- **Firefox**: read from the profile you used most recently. The app looks in
+  `~/.config/mozilla/firefox` (newer Firefox), `~/.mozilla/firefox`, and the
+  Flatpak and Snap locations. If import fails, close Firefox and try again.
 - **Chrome / Chromium / Brave**: cookies are encrypted with a key kept in
   KWallet. Import usually works, but if it fails use the fallback below.
 - **Fallback, any browser**: export a `cookies.txt` file (Netscape format) with
