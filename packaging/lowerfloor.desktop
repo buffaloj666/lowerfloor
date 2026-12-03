@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LowerFloor
+Comment=Download manager for your subscription's member downloads
+Exec=lowerfloor
+Icon=lowerfloor
+Categories=Network;FileTransfer;Qt;
+Terminal=false
