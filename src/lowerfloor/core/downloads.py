@@ -33,6 +33,8 @@ RETRY_STATUSES = (429, 500, 502, 503, 504)
 class State(enum.Enum):
     QUEUED = "Queued"
     RUNNING = "Downloading"
+    WAITING_ENCODE = "Waiting to compress"
+    ENCODING = "Compressing"
     DONE = "Done"
     SKIPPED = "Already exists"
     FAILED = "Failed"
@@ -48,6 +50,7 @@ class Job:
     received: int = 0
     total: int | None = None
     error: str = ""
+    encode_progress: float | None = None  # 0..1 while/after compressing; None = not compressing
     _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def cancel(self) -> None:
@@ -55,6 +58,8 @@ class Job:
 
 
 Listener = Callable[[Job], None]
+# Called after a successful download: (job, report_progress(0..1), cancel_event).
+PostProcess = Callable[[Job, Callable[[float], None], threading.Event], None]
 
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -95,6 +100,7 @@ class DownloadManager:
         max_concurrent: int = 2,
         retries: int = 3,
         on_update: Listener | None = None,
+        post_process: PostProcess | None = None,
     ) -> None:
         self.client = client
         self._max = max(1, max_concurrent)
@@ -106,6 +112,12 @@ class DownloadManager:
         self._ids = count(1)
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
+        # Optional step after each download (e.g. compression). Only one runs at
+        # a time, in the order downloads finished, and a job keeps its download
+        # slot until its step is done, so the next download starts only then.
+        self.post_process = post_process
+        self._post_queue: deque[Job] = deque()
+        self._post_cv = threading.Condition()
 
     # -- public API -------------------------------------------------------
     @property
@@ -157,6 +169,9 @@ class DownloadManager:
     def _run(self, job: Job) -> None:
         try:
             self._download(job)
+            step = self.post_process
+            if job.state is State.DONE and step is not None:
+                self._post(job, step)
         except Exception as e:  # noqa: BLE001 - surface any failure to the UI
             job.state, job.error = State.FAILED, str(e)
         finally:
@@ -165,6 +180,37 @@ class DownloadManager:
                 self._active.discard(job.id)
                 self._idle.notify_all()
             self._pump()
+
+    def _post(self, job: Job, step: PostProcess) -> None:
+        job.state, job.encode_progress = State.WAITING_ENCODE, 0.0
+        self.on_update(job)
+        with self._post_cv:
+            self._post_queue.append(job)
+            while self._post_queue[0] is not job:
+                if job._cancel.is_set():
+                    self._post_queue.remove(job)
+                    self._post_cv.notify_all()
+                    job.state = State.CANCELLED
+                    return
+                self._post_cv.wait(timeout=0.5)
+        try:
+            job.state = State.ENCODING
+            self.on_update(job)
+            last = [0.0]
+
+            def report(fraction: float) -> None:
+                job.encode_progress = fraction
+                now = time.monotonic()
+                if now - last[0] > 0.5:
+                    last[0] = now
+                    self.on_update(job)
+
+            step(job, report, job._cancel)
+            job.state, job.encode_progress = State.DONE, 1.0
+        finally:
+            with self._post_cv:
+                self._post_queue.popleft()
+                self._post_cv.notify_all()
 
     def _download(self, job: Job) -> None:
         opt = job.option

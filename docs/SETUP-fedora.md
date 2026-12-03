@@ -25,6 +25,17 @@ What each is for:
 - **python3-devel / gcc**: only needed if a dependency has to build from source.
 - **xcb-util-cursor**: Qt needs it when running under X11/XWayland. Harmless on Wayland.
 
+### Optional: ffmpeg with x265 (for "Compress files after downloading")
+
+Fedora's own `ffmpeg-free` doesn't include the x265 encoder. Get the full
+ffmpeg from RPM Fusion:
+
+```bash
+sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf swap ffmpeg-free ffmpeg --allowerasing
+ffmpeg -hide_banner -encoders | grep libx265   # should print a line
+```
+
 ## 3. Configure git and GitHub
 
 ```bash

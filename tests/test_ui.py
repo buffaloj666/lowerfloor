@@ -65,3 +65,34 @@ def test_load_all_stops_when_pages_repeat(qtbot):
     assert win.results.rowCount() == 75
     assert max(calls) == 4  # one extra page shows nothing new, then it stops
     assert not win.more_btn.isEnabled()
+
+
+def test_compress_toggle_without_ffmpeg_explains_and_stays_off(qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from lowerfloor.ui import main_window
+
+    shown = []
+    monkeypatch.setattr(main_window.encode, "find_tools", lambda: None)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: shown.append(a))
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    win.compress.setChecked(True)
+    assert not win.compress.isChecked()
+    assert win.downloads.post_process is None
+    assert shown
+
+
+def test_compress_progress_column(qtbot, tmp_path):
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    win.downloads.post_process = lambda job, report, cancel: report(1.0)
+    win.dest.setText(str(tmp_path))
+    win.search_btn.click()
+    qtbot.waitUntil(lambda: win.results.rowCount() > 0, timeout=3000)
+    win.results.setData(win.results.index(0, 0), Qt.Checked.value, Qt.CheckStateRole)
+    win.dl_btn.click()
+    qtbot.waitUntil(lambda: win.queue.rowCount() == 1, timeout=3000)
+    assert win.downloads.wait_idle(10)
+    qtbot.waitUntil(lambda: win.queue.cellWidget(0, 3).value() == 1000, timeout=3000)
+    assert win.queue.item(0, 1).text() == "Done"

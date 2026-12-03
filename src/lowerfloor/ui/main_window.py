@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core import auth
+from ..core import auth, encode
 from ..core.downloads import QUALITY_PREFS, DownloadManager, Job, pick_option
 from ..core.models import SearchPage, SearchQuery
 from ..core.site import SiteClient
@@ -64,6 +64,7 @@ class MainWindow(QMainWindow):
             on_update=self.bridge.updated.emit,
         )
         self._job_rows: dict[int, int] = {}
+        self._encode_tools: encode.Tools | None = None
         self._query = SearchQuery()
         self._page: SearchPage | None = None
         self._tasks = []  # keep references to running tasks
@@ -153,8 +154,8 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.table)
         split.addWidget(res)
 
-        self.queue = QTableWidget(0, 3)
-        self.queue.setHorizontalHeaderLabels(["Title", "Status", "Progress"])
+        self.queue = QTableWidget(0, 4)
+        self.queue.setHorizontalHeaderLabels(["Title", "Status", "Download", "Compress"])
         self.queue.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         split.addWidget(self.queue)
         split.setSizes([500, 200])
@@ -173,12 +174,19 @@ class MainWindow(QMainWindow):
         self.quality.addItems(QUALITY_PREFS)
         self.quality.setCurrentText(self.settings.value("quality", QUALITY_PREFS[0]))
         self.quality.currentTextChanged.connect(lambda q: self.settings.setValue("quality", q))
+        self.compress = QCheckBox("Compress files after downloading")
+        self.compress.setToolTip(
+            "Re-encode each finished download with x265 at 66% of its original bitrate,\n"
+            "keeping resolution, frame rate and audio. One file is compressed at a time."
+        )
+        self.compress.toggled.connect(self._set_compress)
         self.dl_btn = QPushButton("Download selected")
         self.dl_btn.clicked.connect(self._download_selected)
         for w in (QLabel("Save to"), self.dest, browse, QLabel("Simultaneous"), self.conc,
-                  QLabel("Quality"), self.quality, self.dl_btn):
+                  QLabel("Quality"), self.quality, self.compress, self.dl_btn):
             bar.addWidget(w)
         root.addLayout(bar)
+        self.compress.setChecked(self.settings.value("compress", "false") == "true")
 
         self.setCentralWidget(central)
         self._update_paging()
@@ -315,6 +323,19 @@ class MainWindow(QMainWindow):
         self.downloads.max_concurrent = n
         self.settings.setValue("max_concurrent", n)
 
+    def _set_compress(self, on: bool) -> None:
+        if on:
+            if self._encode_tools is None:
+                self._encode_tools = encode.find_tools()
+            if self._encode_tools is None:
+                self.compress.setChecked(False)
+                QMessageBox.information(self, "Compression unavailable", encode.MISSING_TOOLS_HELP)
+                return
+            self.downloads.post_process = encode.make_post_process(self._encode_tools)
+        else:
+            self.downloads.post_process = None
+        self.settings.setValue("compress", "true" if on else "false")
+
     def _download_selected(self) -> None:
         videos = self.results.checked_videos()
         if not videos:
@@ -346,15 +367,25 @@ class MainWindow(QMainWindow):
             self._job_rows[job.id] = row
             self.queue.setItem(row, 0, QTableWidgetItem(job.target.name))
             self.queue.setCellWidget(row, 2, QProgressBar())
+            self.queue.setCellWidget(row, 3, QProgressBar())
         status = job.state.value + (f": {job.error}" if job.error else "")
         self.queue.setItem(row, 1, QTableWidgetItem(status))
         bar: QProgressBar = self.queue.cellWidget(row, 2)
         if job.total:
             bar.setRange(0, 1000)
             bar.setValue(int(1000 * job.received / job.total))
-        elif job.state.name in ("DONE", "SKIPPED"):
+        elif job.state.name in ("DONE", "SKIPPED", "WAITING_ENCODE", "ENCODING"):
             bar.setRange(0, 1)
             bar.setValue(1)
+        enc: QProgressBar = self.queue.cellWidget(row, 3)
+        if job.encode_progress is None:
+            enc.setRange(0, 1)
+            enc.setValue(0)
+            enc.setFormat("—")
+        else:
+            enc.setRange(0, 1000)
+            enc.setFormat("%p%")
+            enc.setValue(int(1000 * job.encode_progress))
 
     # -- helpers ----------------------------------------------------------
     def _bg(self, fn, on_done, on_fail_extra=None) -> None:
