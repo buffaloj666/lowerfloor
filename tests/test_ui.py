@@ -39,3 +39,29 @@ def test_load_more_and_load_all_append_results(qtbot):
     qtbot.waitUntil(lambda: win.search_btn.isEnabled(), timeout=3000)
     assert not win.more_btn.isEnabled()
     assert "all pages loaded" in win.statusBar().currentMessage()
+
+
+class _RepeatingSite(DemoClient):
+    """Like the real site: past the last page it keeps serving the last page."""
+
+    def search(self, q, per_page=25):
+        from dataclasses import replace
+
+        page = super().search(replace(q, page=min(q.page, 3)), per_page)
+        return replace(page, page=q.page, total_pages=None, last_page=False)
+
+
+def test_load_all_stops_when_pages_repeat(qtbot):
+    site = _RepeatingSite()
+    calls = []
+    original = site.search
+    site.search = lambda q, **kw: calls.append(q.page) or original(q, **kw)
+    win = MainWindow(site)
+    qtbot.addWidget(win)
+    win.search_btn.click()
+    qtbot.waitUntil(lambda: win.results.rowCount() == 25, timeout=3000)
+    win.all_btn.click()
+    qtbot.waitUntil(lambda: "all pages loaded" in win.statusBar().currentMessage(), timeout=5000)
+    assert win.results.rowCount() == 75
+    assert max(calls) == 4  # one extra page shows nothing new, then it stops
+    assert not win.more_btn.isEnabled()

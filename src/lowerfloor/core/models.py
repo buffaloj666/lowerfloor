@@ -36,6 +36,9 @@ class SearchPage:
     total_pages: int | None = None
     note: str = ""  # shown to the user, e.g. why a page came back empty
     last_page: bool = False  # True when there is nothing after this page
+    # IDs of every shoot on the page before local filters (e.g. dates) were
+    # applied, so callers can tell a repeated page from a filtered-out one.
+    raw_ids: tuple[str, ...] = ()
 
     @property
     def has_more(self) -> bool:

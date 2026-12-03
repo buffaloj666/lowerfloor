@@ -121,6 +121,7 @@ class MainWindow(QMainWindow):
         self.all_btn.clicked.connect(lambda: self._load_more(keep_going=True))
         self.stop_btn.clicked.connect(self._stop_loading)
         self._keep_loading = False
+        self._seen_ids: set[str] = set()
         self.page_lbl = QLabel("")
         for w in (self.search_btn, self.more_btn, self.all_btn, self.stop_btn, self.page_lbl):
             btns.addWidget(w)
@@ -241,6 +242,7 @@ class MainWindow(QMainWindow):
             page=max(1, page),
         )
         self._keep_loading = False
+        self._seen_ids = set()
         self.results.set_videos([])
         self._page = None
         self._fetch(self._query)
@@ -264,6 +266,13 @@ class MainWindow(QMainWindow):
         def done(page: SearchPage):
             self._page = page
             added = self.results.append_videos(page.videos)
+            # Past the real last page the site keeps serving shoots we already
+            # have, so a page with nothing new means we've reached the end.
+            raw = set(page.raw_ids or (v.id for v in page.videos))
+            if q.page > 1 and not (raw - self._seen_ids):
+                page = replace(page, last_page=True)
+                self._page = page
+            self._seen_ids |= raw
             total = self.results.rowCount()
             if page.note:
                 self._keep_loading = False

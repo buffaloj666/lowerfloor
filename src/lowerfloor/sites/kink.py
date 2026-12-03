@@ -94,11 +94,12 @@ def parse_listing(page_html: str, page: int = 1) -> SearchPage:
         for a in tree.css(".pagination a[data-page]")
         if (a.attributes.get("data-page") or "").isdigit()
     ]
+    ids = tuple(v.id for v in videos)
     if pages:
         total = max(*pages, page)
-        return SearchPage(videos, page, total, last_page=page >= total)
+        return SearchPage(videos, page, total, last_page=page >= total, raw_ids=ids)
     # No page links: the count is unknown, so keep going until a page is empty.
-    return SearchPage(videos, page, None, last_page=not videos)
+    return SearchPage(videos, page, None, last_page=not videos, raw_ids=ids)
 
 
 def parse_shoot(page_html: str, shoot_id: str) -> tuple[Video, list[DownloadOption]]:
@@ -286,4 +287,6 @@ def _filter_dates(page: SearchPage, q: SearchQuery) -> SearchPage:
         and (not q.date_from or v.released >= q.date_from)
         and (not q.date_to or v.released <= q.date_to)
     ]
-    return SearchPage(keep, page.page, page.total_pages, page.note, page.last_page)
+    return SearchPage(
+        keep, page.page, page.total_pages, page.note, page.last_page, page.raw_ids
+    )
