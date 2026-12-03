@@ -21,3 +21,21 @@ def test_search_check_and_download(qtbot, tmp_path):
     assert win.downloads.wait_idle(10)
     files = list(tmp_path.rglob("*.mp4"))
     assert len(files) == 2
+
+
+def test_load_more_and_load_all_append_results(qtbot):
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    win.search_btn.click()
+    qtbot.waitUntil(lambda: win.results.rowCount() == 25, timeout=3000)
+    win.results.setData(win.results.index(0, 0), Qt.Checked.value, Qt.CheckStateRole)
+
+    win.more_btn.click()
+    qtbot.waitUntil(lambda: win.results.rowCount() == 50, timeout=3000)
+    assert len(win.results.checked_videos()) == 1  # earlier ticks are kept
+
+    win.all_btn.click()
+    qtbot.waitUntil(lambda: win.results.rowCount() == 120, timeout=5000)
+    qtbot.waitUntil(lambda: win.search_btn.isEnabled(), timeout=3000)
+    assert not win.more_btn.isEnabled()
+    assert "all pages loaded" in win.statusBar().currentMessage()

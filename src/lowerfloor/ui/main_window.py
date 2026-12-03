@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QObject, QSettings, Qt, Signal
@@ -36,6 +37,9 @@ from ..core.models import SearchPage, SearchQuery
 from ..core.site import SiteClient
 from .results_model import ResultsModel
 from .workers import run_async
+
+# Safety cap for "Load all pages" (the site is asked at most once a second).
+MAX_PAGES = 200
 
 
 class _JobBridge(QObject):
@@ -110,12 +114,15 @@ class MainWindow(QMainWindow):
         self.search_btn = QPushButton("Search")
         self.search_btn.setDefault(True)
         self.search_btn.clicked.connect(lambda: self._search(page=1))
-        self.prev_btn = QPushButton("◀ Prev")
-        self.next_btn = QPushButton("Next ▶")
-        self.prev_btn.clicked.connect(lambda: self._search(page=self._query.page - 1))
-        self.next_btn.clicked.connect(lambda: self._search(page=self._query.page + 1))
+        self.more_btn = QPushButton("Load more")
+        self.all_btn = QPushButton("Load all pages")
+        self.stop_btn = QPushButton("Stop")
+        self.more_btn.clicked.connect(lambda: self._load_more(keep_going=False))
+        self.all_btn.clicked.connect(lambda: self._load_more(keep_going=True))
+        self.stop_btn.clicked.connect(self._stop_loading)
+        self._keep_loading = False
         self.page_lbl = QLabel("")
-        for w in (self.search_btn, self.prev_btn, self.next_btn, self.page_lbl):
+        for w in (self.search_btn, self.more_btn, self.all_btn, self.stop_btn, self.page_lbl):
             btns.addWidget(w)
         btns.addStretch()
         form.addRow(btns)
@@ -222,6 +229,7 @@ class MainWindow(QMainWindow):
 
     # -- search -----------------------------------------------------------
     def _search(self, page: int) -> None:
+        """Start a new search; results replace the list."""
         tags = tuple(t.strip() for t in self.q_tags.text().split(",") if t.strip())
         self._query = SearchQuery(
             text=self.q_text.text().strip(),
@@ -232,30 +240,64 @@ class MainWindow(QMainWindow):
             date_to=self.d_to.date().toPython() if self.use_dates.isChecked() else None,
             page=max(1, page),
         )
-        self.search_btn.setEnabled(False)
-        self._set_status("Searching…")
-        q = self._query
+        self._keep_loading = False
+        self.results.set_videos([])
+        self._page = None
+        self._fetch(self._query)
+
+    def _load_more(self, keep_going: bool) -> None:
+        """Fetch the next page and add it below the current results."""
+        if not (self._page and self._page.has_more):
+            return
+        self._keep_loading = keep_going
+        self._query = replace(self._query, page=self._page.page + 1)
+        self._fetch(self._query)
+
+    def _stop_loading(self) -> None:
+        self._keep_loading = False
+        self._set_status("Stopping after this page…")
+
+    def _fetch(self, q: SearchQuery) -> None:
+        self._set_busy(True)
+        self._set_status(f"Loading page {q.page}…")
 
         def done(page: SearchPage):
             self._page = page
-            self.results.set_videos(page.videos)
-            self.search_btn.setEnabled(True)
-            self._update_paging()
-            self._set_status(f"{len(page.videos)} results on this page")
+            added = self.results.append_videos(page.videos)
+            total = self.results.rowCount()
             if page.note:
+                self._keep_loading = False
                 box = QMessageBox(QMessageBox.Information, "Search", page.note, parent=self)
                 box.setTextInteractionFlags(Qt.TextSelectableByMouse)
                 box.exec()
+            if self._keep_loading and page.has_more and q.page < MAX_PAGES:
+                self._set_status(f"Loaded page {page.page}: {total} videos so far…")
+                self._load_more(keep_going=True)
+                return
+            self._keep_loading = False
+            self._set_busy(False)
+            end = "" if page.has_more else " (all pages loaded)"
+            self._set_status(f"{total} videos listed, {added} from page {page.page}{end}")
 
-        self._bg(lambda: self.site.search(q), done, lambda: self.search_btn.setEnabled(True))
+        def failed():
+            self._keep_loading = False
+            self._set_busy(False)
 
-    def _update_paging(self) -> None:
+        self._bg(lambda: self.site.search(q), done, failed)
+
+    def _set_busy(self, busy: bool) -> None:
+        self.search_btn.setEnabled(not busy)
+        more = bool(not busy and self._page and self._page.has_more)
+        self.more_btn.setEnabled(more)
+        self.all_btn.setEnabled(more)
+        self.stop_btn.setEnabled(busy and self._keep_loading)
         p = self._page
-        self.prev_btn.setEnabled(bool(p and p.page > 1))
-        self.next_btn.setEnabled(bool(p and (p.total_pages is None or p.page < p.total_pages)))
         if p:
             total = f" of {p.total_pages}" if p.total_pages else ""
             self.page_lbl.setText(f"Page {p.page}{total}")
+
+    def _update_paging(self) -> None:
+        self._set_busy(False)
 
     # -- downloads --------------------------------------------------------
     def _pick_dest(self) -> None:

@@ -74,7 +74,7 @@ class DemoClient(SiteClient):
         hits = [v for v in self._catalog if match(v)]
         pages = max(1, -(-len(hits) // per_page))
         start = (q.page - 1) * per_page
-        return SearchPage(hits[start : start + per_page], q.page, pages)
+        return SearchPage(hits[start : start + per_page], q.page, pages, last_page=q.page >= pages)
 
     def download_options(self, video: Video) -> list[DownloadOption]:
         return [

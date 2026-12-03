@@ -147,3 +147,18 @@ def test_sanitize_html_removes_secrets():
     secrets = ("SECRET1", "SECRET2", "100439165", "100439166", "abc123", "a@b.com")
     for secret in (*secrets, "0123456789abcdef0123"):
         assert secret not in out
+
+
+def test_listing_without_page_links_keeps_going_until_empty():
+    from lowerfloor.sites.kink import parse_listing
+
+    cards_only = LISTING.split('<div role="navigation"')[0]
+    page = parse_listing(cards_only, 3)
+    assert page.total_pages is None and page.has_more
+    assert not parse_listing("<html></html>", 4).has_more
+
+
+def test_later_empty_page_is_end_not_error():
+    c = _client(lambda req: httpx.Response(200, text="<html><title>x</title></html>"))
+    page = c.search(SearchQuery(page=2))
+    assert page.videos == [] and page.note == "" and not page.has_more

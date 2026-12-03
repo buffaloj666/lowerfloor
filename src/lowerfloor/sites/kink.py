@@ -94,8 +94,11 @@ def parse_listing(page_html: str, page: int = 1) -> SearchPage:
         for a in tree.css(".pagination a[data-page]")
         if (a.attributes.get("data-page") or "").isdigit()
     ]
-    total = max(pages) if pages else page
-    return SearchPage(videos, page, max(total, page))
+    if pages:
+        total = max(*pages, page)
+        return SearchPage(videos, page, total, last_page=page >= total)
+    # No page links: the count is unknown, so keep going until a page is empty.
+    return SearchPage(videos, page, None, last_page=not videos)
 
 
 def parse_shoot(page_html: str, shoot_id: str) -> tuple[Video, list[DownloadOption]]:
@@ -202,8 +205,8 @@ class KinkClient(SiteClient):
             resp = self.get("/shoots", params=params)
         resp.raise_for_status()
         result = parse_listing(resp.text, query.page)
-        if not result.videos:
-            result = SearchPage([], query.page, query.page, self._diagnose(resp))
+        if not result.videos and query.page == 1:
+            result = SearchPage([], 1, 1, self._diagnose(resp), last_page=True)
         return _filter_dates(result, query)
 
     def _diagnose(self, resp) -> str:
@@ -283,4 +286,4 @@ def _filter_dates(page: SearchPage, q: SearchQuery) -> SearchPage:
         and (not q.date_from or v.released >= q.date_from)
         and (not q.date_to or v.released <= q.date_to)
     ]
-    return SearchPage(keep, page.page, page.total_pages)
+    return SearchPage(keep, page.page, page.total_pages, page.note, page.last_page)

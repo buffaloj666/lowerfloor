@@ -35,6 +35,13 @@ class SearchPage:
     page: int = 1
     total_pages: int | None = None
     note: str = ""  # shown to the user, e.g. why a page came back empty
+    last_page: bool = False  # True when there is nothing after this page
+
+    @property
+    def has_more(self) -> bool:
+        if self.last_page:
+            return False
+        return self.total_pages is None or self.page < self.total_pages
 
 
 @dataclass(frozen=True)
