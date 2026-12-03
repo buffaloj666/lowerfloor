@@ -24,7 +24,13 @@ class SiteClient(ABC):
     def __init__(self, min_interval: float = 1.0) -> None:
         self.http = httpx.Client(
             base_url=self.base_url,
-            headers={"User-Agent": USER_AGENT},
+            headers={
+                "User-Agent": USER_AGENT,
+                # Ask for the normal web page, as a browser does. Without this
+                # some servers answer with a different (e.g. JSON) response.
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
             follow_redirects=True,
             timeout=30.0,
         )
