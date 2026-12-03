@@ -94,7 +94,6 @@ class MainWindow(QMainWindow):
         # Search panel
         box = QGroupBox("Search")
         form = QFormLayout(box)
-        self.q_text = QLineEdit(placeholderText="Title keywords")
         self.q_channel = QLineEdit(placeholderText="Channel / series")
         self.q_performer = QLineEdit(placeholderText="Performer name, or their model page URL")
         self.q_tags = QLineEdit(placeholderText="Comma-separated tags")
@@ -105,7 +104,6 @@ class MainWindow(QMainWindow):
         for w in (self.use_dates, self.d_from, QLabel("and"), self.d_to):
             dates.addWidget(w)
         dates.addStretch()
-        form.addRow("Keywords", self.q_text)
         form.addRow("Channel", self.q_channel)
         form.addRow("Performer", self.q_performer)
         form.addRow("Tags", self.q_tags)
@@ -127,7 +125,7 @@ class MainWindow(QMainWindow):
             btns.addWidget(w)
         btns.addStretch()
         form.addRow(btns)
-        for le in (self.q_text, self.q_channel, self.q_performer, self.q_tags):
+        for le in (self.q_channel, self.q_performer, self.q_tags):
             le.returnPressed.connect(lambda: self._search(page=1))
         root.addWidget(box)
 
@@ -233,7 +231,6 @@ class MainWindow(QMainWindow):
         """Start a new search; results replace the list."""
         tags = tuple(t.strip() for t in self.q_tags.text().split(",") if t.strip())
         self._query = SearchQuery(
-            text=self.q_text.text().strip(),
             channel=self.q_channel.text().strip() or None,
             performer=self.q_performer.text().strip() or None,
             tags=tags,
