@@ -35,6 +35,7 @@ from ..core import auth, encode
 from ..core.downloads import QUALITY_PREFS, DownloadManager, Job, pick_option
 from ..core.models import SearchPage, SearchQuery
 from ..core.site import SiteClient
+from .encode_widgets import EncodeProgressBar, EncodingOptions
 from .results_model import ResultsModel
 from .workers import run_async
 
@@ -176,7 +177,7 @@ class MainWindow(QMainWindow):
         self.quality.currentTextChanged.connect(lambda q: self.settings.setValue("quality", q))
         self.compress = QCheckBox("Compress files after downloading")
         self.compress.setToolTip(
-            "Re-encode each finished download with x265 at 66% of its original bitrate,\n"
+            "Re-encode each finished download with x265 (see Encoding options),\n"
             "keeping resolution, frame rate and audio. One file is compressed at a time."
         )
         self.compress.toggled.connect(self._set_compress)
@@ -186,6 +187,9 @@ class MainWindow(QMainWindow):
                   QLabel("Quality"), self.quality, self.compress, self.dl_btn):
             bar.addWidget(w)
         root.addLayout(bar)
+        self.enc_options = EncodingOptions(self.settings)
+        root.addWidget(self.enc_options)
+        self.enc_options.setEnabled(False)
         self.compress.setChecked(self.settings.value("compress", "false") == "true")
 
         self.setCentralWidget(central)
@@ -331,9 +335,13 @@ class MainWindow(QMainWindow):
                 self.compress.setChecked(False)
                 QMessageBox.information(self, "Compression unavailable", encode.MISSING_TOOLS_HELP)
                 return
-            self.downloads.post_process = encode.make_post_process(self._encode_tools)
+            self.downloads.post_process = encode.make_post_process(
+                self._encode_tools, self.enc_options.settings
+            )
         else:
             self.downloads.post_process = None
+        # The options only matter when compressing, so grey them out otherwise.
+        self.enc_options.setEnabled(on)
         self.settings.setValue("compress", "true" if on else "false")
 
     def _download_selected(self) -> None:
@@ -367,7 +375,7 @@ class MainWindow(QMainWindow):
             self._job_rows[job.id] = row
             self.queue.setItem(row, 0, QTableWidgetItem(job.target.name))
             self.queue.setCellWidget(row, 2, QProgressBar())
-            self.queue.setCellWidget(row, 3, QProgressBar())
+            self.queue.setCellWidget(row, 3, EncodeProgressBar())
         status = job.state.value + (f": {job.error}" if job.error else "")
         self.queue.setItem(row, 1, QTableWidgetItem(status))
         bar: QProgressBar = self.queue.cellWidget(row, 2)
@@ -377,15 +385,8 @@ class MainWindow(QMainWindow):
         elif job.state.name in ("DONE", "SKIPPED", "WAITING_ENCODE", "ENCODING"):
             bar.setRange(0, 1)
             bar.setValue(1)
-        enc: QProgressBar = self.queue.cellWidget(row, 3)
-        if job.encode_progress is None:
-            enc.setRange(0, 1)
-            enc.setValue(0)
-            enc.setFormat("—")
-        else:
-            enc.setRange(0, 1000)
-            enc.setFormat("%p%")
-            enc.setValue(int(1000 * job.encode_progress))
+        enc: EncodeProgressBar = self.queue.cellWidget(row, 3)
+        enc.set_state(job.encode_progress, job.encode_pass, job.encode_passes)
 
     # -- helpers ----------------------------------------------------------
     def _bg(self, fn, on_done, on_fail_extra=None) -> None:

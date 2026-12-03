@@ -50,7 +50,9 @@ class Job:
     received: int = 0
     total: int | None = None
     error: str = ""
-    encode_progress: float | None = None  # 0..1 while/after compressing; None = not compressing
+    encode_progress: float | None = None  # 0..1 of the current pass; None = not compressing
+    encode_pass: int = 1  # current pass (two-pass encodes report 1 then 2)
+    encode_passes: int = 1
     _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def cancel(self) -> None:
@@ -58,8 +60,9 @@ class Job:
 
 
 Listener = Callable[[Job], None]
-# Called after a successful download: (job, report_progress(0..1), cancel_event).
-PostProcess = Callable[[Job, Callable[[float], None], threading.Event], None]
+# Called after a successful download: (job, report, cancel_event), where
+# report(fraction_of_pass, pass_number=1, total_passes=1).
+PostProcess = Callable[[Job, Callable[..., None], threading.Event], None]
 
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -198,10 +201,11 @@ class DownloadManager:
             self.on_update(job)
             last = [0.0]
 
-            def report(fraction: float) -> None:
-                job.encode_progress = fraction
+            def report(fraction: float, pass_no: int = 1, passes: int = 1) -> None:
+                new_pass = pass_no != job.encode_pass
+                job.encode_progress, job.encode_pass, job.encode_passes = fraction, pass_no, passes
                 now = time.monotonic()
-                if now - last[0] > 0.5:
+                if new_pass or now - last[0] > 0.5:
                     last[0] = now
                     self.on_update(job)
 

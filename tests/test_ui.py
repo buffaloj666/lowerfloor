@@ -94,5 +94,58 @@ def test_compress_progress_column(qtbot, tmp_path):
     win.dl_btn.click()
     qtbot.waitUntil(lambda: win.queue.rowCount() == 1, timeout=3000)
     assert win.downloads.wait_idle(10)
-    qtbot.waitUntil(lambda: win.queue.cellWidget(0, 3).value() == 1000, timeout=3000)
+    qtbot.waitUntil(lambda: win.queue.cellWidget(0, 3).text == "100%", timeout=3000)
     assert win.queue.item(0, 1).text() == "Done"
+
+
+def test_encoding_options_follow_type_and_compress_toggle(qtbot, monkeypatch):
+    from lowerfloor.core import encode
+    from lowerfloor.ui import main_window
+
+    monkeypatch.setattr(main_window.encode, "find_tools", lambda: encode.Tools("ff", "fp"))
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    opts = win.enc_options
+    win.compress.setChecked(False)
+    assert not opts.isEnabled() and win.downloads.post_process is None
+    win.compress.setChecked(True)
+    assert opts.isEnabled() and win.downloads.post_process is not None
+
+    win.show()
+    for i in range(opts.mode.count()):
+        opts.mode.setCurrentIndex(i)
+        mode = opts.mode.currentData()
+        assert opts.ratio.isVisible() == (mode == encode.Mode.VBR_RATIO)
+        assert opts.bitrate.isVisible() == (mode == encode.Mode.VBR)
+        assert opts.crf.isVisible() == (mode == encode.Mode.CRF)
+        assert opts.two_pass.isVisible() == (mode != encode.Mode.CRF)
+
+    opts.mode.setCurrentIndex(opts.mode.findData(encode.Mode.VBR))
+    opts.preset.setCurrentText("Slow")
+    opts.bitrate.setValue(3000)
+    opts.two_pass.setChecked(True)
+    s = opts.settings()
+    assert (s.mode, s.preset, s.bitrate_kbps, s.passes) == (encode.Mode.VBR, "slow", 3000, 2)
+    win.compress.setChecked(False)
+
+
+def test_encoding_defaults():
+    from lowerfloor.core.encode import EncodeSettings, Mode
+
+    d = EncodeSettings()
+    assert (d.preset, d.mode, d.ratio, d.two_pass) == ("medium", Mode.VBR_RATIO, 0.60, False)
+
+
+def test_two_pass_bar_shows_both_passes(qtbot):
+    from lowerfloor.ui.encode_widgets import EncodeProgressBar
+
+    bar = EncodeProgressBar()
+    qtbot.addWidget(bar)
+    bar.set_state(None)
+    assert bar.text == "—"
+    bar.set_state(0.5, 1, 2)
+    assert (bar.pass1, bar.pass2, bar.text) == (0.5, 0.0, "Pass 1/2 · 50%")
+    bar.set_state(0.25, 2, 2)
+    assert (bar.pass1, bar.pass2, bar.text) == (1.0, 0.25, "Pass 2/2 · 25%")
+    bar.set_state(0.4)
+    assert bar.text == "40%"

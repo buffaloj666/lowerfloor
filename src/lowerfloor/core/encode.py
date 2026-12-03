@@ -1,7 +1,8 @@
 """Optional post-download compression: re-encode video with x265 via ffmpeg.
 
 The output keeps the source's resolution, frame rate and audio (copied as is)
-and targets a fraction of the source's video bitrate (default 66%).
+and is encoded with x265 in one of three modes: a percentage of the source's
+video bitrate (default 60%), a fixed bitrate, or constant quality (CRF).
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_RATIO = 0.66
+DEFAULT_RATIO = 0.60
 
 
 class EncodeError(Exception):
@@ -107,31 +108,95 @@ def probe(tools: Tools, path: Path) -> MediaInfo:
     return MediaInfo(duration, vbr)
 
 
-def encode(
-    tools: Tools,
-    src: Path,
-    ratio: float = DEFAULT_RATIO,
-    on_progress: Callable[[float], None] | None = None,
-    cancel: threading.Event | None = None,
-) -> Path:
-    """Re-encode `src` in place (via a temp file). Returns the final path."""
-    info = probe(tools, src)
-    bitrate = max(int(info.video_bitrate * ratio), 100_000)
-    tmp = src.with_name(src.stem + ".encoding" + src.suffix)
-    cmd = [
+PRESETS = [
+    "ultrafast", "superfast", "veryfast", "faster", "fast",
+    "medium", "slow", "slower", "veryslow", "placebo",
+]
+
+
+class Mode:
+    VBR_RATIO = "vbr_ratio"  # a percentage of the source's video bitrate
+    VBR = "vbr"  # a fixed target bitrate
+    CRF = "crf"  # constant quality
+
+
+MODE_LABELS = {
+    Mode.VBR_RATIO: "Variable Bit Rate (Ratio)",
+    Mode.VBR: "Variable Bit Rate",
+    Mode.CRF: "CRF",
+}
+
+
+@dataclass(frozen=True)
+class EncodeSettings:
+    preset: str = "medium"
+    mode: str = Mode.VBR_RATIO
+    ratio: float = DEFAULT_RATIO  # VBR (Ratio): fraction of the source bitrate
+    bitrate_kbps: int = 5000  # VBR: target video bitrate
+    crf: float = 28.0  # CRF: x265's own default; lower = better quality, bigger file
+    two_pass: bool = False  # VBR modes only
+
+    @property
+    def passes(self) -> int:
+        return 2 if self.two_pass and self.mode != Mode.CRF else 1
+
+    def target_bitrate(self, info: MediaInfo) -> int | None:
+        if self.mode == Mode.CRF:
+            return None
+        if self.mode == Mode.VBR:
+            bps = self.bitrate_kbps * 1000
+        else:
+            bps = int(info.video_bitrate * self.ratio)
+        return max(bps, 100_000)
+
+
+# on_progress(fraction_of_current_pass, pass_number, total_passes)
+Progress = Callable[[float, int, int], None]
+
+
+def build_commands(
+    tools: Tools, src: Path, tmp: Path, info: MediaInfo, s: EncodeSettings, stats: Path
+) -> list[list[str]]:
+    """The ffmpeg command line(s) for these settings: one per pass."""
+    if s.preset not in PRESETS:
+        raise EncodeError(f"Unknown preset: {s.preset}")
+    head = [
         tools.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-        "-i", str(src),
+        "-i", str(src.resolve()),
+    ]
+    rate = (
+        ["-crf", f"{s.crf:g}"] if s.mode == Mode.CRF
+        else ["-b:v", str(s.target_bitrate(info))]
+    )
+    video = ["-c:v", "libx265", *rate, "-preset", s.preset]
+    tail = ["-progress", "pipe:1", "-nostats"]
+    output = [
         "-map", "0:v:0", "-map", "0:a?",
-        "-c:v", "libx265", "-b:v", str(bitrate), "-preset", "medium",
-        "-x265-params", "log-level=error",
         "-tag:v", "hvc1",  # plays in Apple players too
         "-c:a", "copy",
         "-map_metadata", "0", "-movflags", "+faststart",
-        "-progress", "pipe:1", "-nostats",
-        str(tmp),
     ]
+    if s.passes == 1:
+        params = ["-x265-params", "log-level=error"]
+        return [[*head, *video, *params, *output, *tail, str(tmp.resolve())]]
+    # A bare file name: ffmpeg runs inside the work folder, so no drive-letter
+    # colon (Windows) can confuse x265's "key=value:key=value" option parsing.
+    stats_arg = f"stats={stats.name}"
+    first = [
+        *head, "-map", "0:v:0", *video,
+        "-x265-params", f"pass=1:{stats_arg}:log-level=error",
+        "-an", "-f", "null", *tail, os.devnull,
+    ]
+    second = [
+        *head, *video, "-x265-params", f"pass=2:{stats_arg}:log-level=error",
+        *output, *tail, str(tmp.resolve()),
+    ]
+    return [first, second]
+
+
+def _run_pass(cmd, duration, report, cancel, cwd) -> None:
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env(),
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env(), cwd=cwd,
         # Run below normal priority so the desktop stays responsive.
         preexec_fn=(lambda: os.nice(10)) if hasattr(os, "nice") else None,
     )
@@ -146,8 +211,8 @@ def encode(
                 proc.terminate()
                 break
             key, _, value = line.strip().partition("=")
-            if key in ("out_time_us", "out_time_ms") and value.isdigit() and on_progress:
-                on_progress(min(int(value) / 1_000_000 / info.duration, 1.0))
+            if key in ("out_time_us", "out_time_ms") and value.isdigit():
+                report(min(int(value) / 1_000_000 / duration, 1.0))
         proc.wait()
     finally:
         if proc.poll() is None:
@@ -155,21 +220,52 @@ def encode(
             proc.wait()
     err_reader.join(timeout=2)
     if cancel is not None and cancel.is_set():
-        tmp.unlink(missing_ok=True)
         raise EncodeError("Cancelled")
-    if proc.returncode != 0 or not tmp.exists():
-        tmp.unlink(missing_ok=True)
+    if proc.returncode != 0:
         raise EncodeError("ffmpeg failed: " + "".join(stderr_lines).strip()[-500:])
+
+
+def encode(
+    tools: Tools,
+    src: Path,
+    settings: EncodeSettings | None = None,
+    on_progress: Progress | None = None,
+    cancel: threading.Event | None = None,
+) -> Path:
+    """Re-encode `src` in place (via a temp file). Returns the final path."""
+    import tempfile
+
+    s = settings or EncodeSettings()
+    info = probe(tools, src)
+    tmp = src.with_name(src.stem + ".encoding" + src.suffix)
+    with tempfile.TemporaryDirectory(prefix="lowerfloor-x265-") as workdir:
+        commands = build_commands(tools, src, tmp, info, s, Path(workdir) / "x265.log")
+        total = len(commands)
+        try:
+            for number, cmd in enumerate(commands, start=1):
+                def report(fraction, number=number):
+                    if on_progress:
+                        on_progress(fraction, number, total)
+
+                _run_pass(cmd, info.duration, report, cancel, workdir)
+                report(1.0)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    if not tmp.exists():
+        raise EncodeError("ffmpeg didn't produce an output file")
     tmp.replace(src)
-    if on_progress:
-        on_progress(1.0)
     return src
 
 
-def make_post_process(tools: Tools, ratio: float = DEFAULT_RATIO):
-    """Adapter for DownloadManager.post_process."""
+def make_post_process(tools: Tools, settings: Callable[[], EncodeSettings]):
+    """Adapter for DownloadManager.post_process.
+
+    `settings` is called when each file starts compressing, so changes in the
+    app apply to files that haven't started yet.
+    """
 
     def step(job, report, cancel) -> None:
-        encode(tools, job.target, ratio, report, cancel)
+        encode(tools, job.target, settings(), report, cancel)
 
     return step

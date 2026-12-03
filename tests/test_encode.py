@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import threading
 import time
@@ -85,29 +86,90 @@ def _ffprobe(path):
     return {s["codec_type"]: s for s in json.loads(out)["streams"]}
 
 
-@needs_ffmpeg
-def test_real_encode_keeps_size_and_fps_at_two_thirds_bitrate(tmp_path):
-    src = tmp_path / "clip.mp4"
+def _clip(path, seconds=4, kbps=1500):
     subprocess.run(
         [TOOLS.ffmpeg, "-v", "error", "-y",
-         "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4",
-         "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
-         "-c:v", "libx264", "-b:v", "1500k", "-c:a", "aac", "-shortest", str(src)],
+         "-f", "lavfi", "-i", f"testsrc2=size=320x240:rate=25:duration={seconds}",
+         "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+         "-c:v", "libx264", "-b:v", f"{kbps}k", "-c:a", "aac", "-shortest", str(path)],
         check=True,
     )
-    before = _ffprobe(src)
-    seen = []
-    encode.encode(TOOLS, src, on_progress=seen.append)
-    after = _ffprobe(src)
 
+
+def _check_kept(before, after):
     assert after["video"]["codec_name"] == "hevc"
     for key in ("width", "height", "r_frame_rate"):
         assert after["video"][key] == before["video"][key]
     assert after["audio"]["codec_name"] == before["audio"]["codec_name"]  # copied
+
+
+@needs_ffmpeg
+def test_ratio_mode_keeps_size_and_fps_at_chosen_share_of_bitrate(tmp_path):
+    src = tmp_path / "clip.mp4"
+    _clip(src)
+    before = _ffprobe(src)
+    seen = []
+    settings = encode.EncodeSettings(mode=encode.Mode.VBR_RATIO, ratio=0.6, preset="veryfast")
+    encode.encode(TOOLS, src, settings, on_progress=lambda *a: seen.append(a))
+    after = _ffprobe(src)
+    _check_kept(before, after)
     ratio = int(after["video"]["bit_rate"]) / int(before["video"]["bit_rate"])
-    assert 0.4 < ratio < 0.85, ratio
-    assert seen and seen[-1] == 1.0
+    assert 0.35 < ratio < 0.8, ratio
+    assert seen[-1] == (1.0, 1, 1)
     assert not list(tmp_path.glob("*.encoding.*"))
+
+
+@needs_ffmpeg
+def test_fixed_bitrate_two_pass_reports_both_passes(tmp_path):
+    src = tmp_path / "clip.mp4"
+    _clip(src, kbps=2000)
+    before = _ffprobe(src)
+    seen = []
+    settings = encode.EncodeSettings(
+        mode=encode.Mode.VBR, bitrate_kbps=500, two_pass=True, preset="veryfast"
+    )
+    encode.encode(TOOLS, src, settings, on_progress=lambda *a: seen.append(a))
+    after = _ffprobe(src)
+    _check_kept(before, after)
+    assert 300_000 < int(after["video"]["bit_rate"]) < 750_000
+    assert {(p, n) for _, p, n in seen} == {(1, 2), (2, 2)}
+    assert (1.0, 1, 2) in seen and seen[-1] == (1.0, 2, 2)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.mp4"]
+
+
+@needs_ffmpeg
+def test_crf_mode(tmp_path):
+    src = tmp_path / "clip.mp4"
+    _clip(src)
+    before = _ffprobe(src)
+    settings = encode.EncodeSettings(mode=encode.Mode.CRF, crf=30, two_pass=True)
+    assert settings.passes == 1  # two-pass doesn't apply to CRF
+    encode.encode(TOOLS, src, settings)
+    _check_kept(before, _ffprobe(src))
+
+
+def test_commands_follow_settings(tmp_path):
+    tools = encode.Tools("ffmpeg", "ffprobe")
+    info = encode.MediaInfo(duration=10, video_bitrate=8_000_000)
+    src, tmp, stats = tmp_path / "a.mp4", tmp_path / "a.encoding.mp4", tmp_path / "x265.log"
+
+    def cmds(**kw):
+        return encode.build_commands(tools, src, tmp, info, encode.EncodeSettings(**kw), stats)
+
+    (one,) = cmds()
+    assert one[one.index("-b:v") + 1] == "4800000"  # 60% of 8 Mb/s by default
+    assert one[one.index("-preset") + 1] == "medium"
+    (one,) = cmds(mode=encode.Mode.VBR, bitrate_kbps=3000, preset="slow")
+    assert one[one.index("-b:v") + 1] == "3000000"
+    assert one[one.index("-preset") + 1] == "slow"
+    (one,) = cmds(mode=encode.Mode.CRF, crf=22.5)
+    assert one[one.index("-crf") + 1] == "22.5" and "-b:v" not in one
+    first, second = cmds(two_pass=True)
+    assert "pass=1:stats=x265.log" in first[first.index("-x265-params") + 1]
+    assert "-an" in first and first[-1] == os.devnull
+    assert "pass=2:stats=x265.log" in second[second.index("-x265-params") + 1]
+    with pytest.raises(encode.EncodeError):
+        cmds(preset="warp-speed")
 
 
 @needs_ffmpeg
