@@ -162,3 +162,16 @@ def test_later_empty_page_is_end_not_error():
     c = _client(lambda req: httpx.Response(200, text="<html><title>x</title></html>"))
     page = c.search(SearchQuery(page=2))
     assert page.videos == [] and page.note == "" and not page.has_more
+
+
+def test_date_range_stops_once_past_start_date():
+    c = _client(lambda req: httpx.Response(200, text=LISTING))
+    dates = sorted(v.released for v in parse_listing(LISTING).videos)
+    # Start date inside this page: some shoots are older, so no later page can match.
+    page = c.search(SearchQuery(date_from=dates[-1], page=2))
+    assert not page.has_more
+    # Start date older than everything on the page: keep going.
+    from datetime import timedelta
+
+    page = c.search(SearchQuery(date_from=dates[0] - timedelta(days=1), page=2))
+    assert page.has_more
