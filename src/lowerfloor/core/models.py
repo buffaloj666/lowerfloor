@@ -7,11 +7,19 @@ from datetime import date
 
 
 @dataclass(frozen=True)
+class Choice:
+    """An option for a search field: what the user sees, and what the site wants."""
+
+    label: str
+    value: str
+
+
+@dataclass(frozen=True)
 class SearchQuery:
     text: str = ""
     channel: str | None = None
     performer: str | None = None
-    tags: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()  # tag values (Choice.value) from SiteClient.tags()
     date_from: date | None = None
     date_to: date | None = None
     page: int = 1

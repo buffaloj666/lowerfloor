@@ -9,7 +9,14 @@ import pytest
 from lowerfloor.core.downloads import pick_option
 from lowerfloor.core.models import SearchQuery, Video
 from lowerfloor.core.site import AuthError
-from lowerfloor.sites.kink import KinkClient, channel_slug, parse_listing, parse_shoot
+from lowerfloor.sites.kink import (
+    KinkClient,
+    channel_slug,
+    parse_channels,
+    parse_listing,
+    parse_shoot,
+    parse_tags,
+)
 
 FIX = Path(__file__).parent / "fixtures"
 LISTING = (FIX / "listing.html").read_text()
@@ -99,6 +106,48 @@ def test_search_builds_listing_url():
     assert url.params["q"] == "anal"
     assert url.params["page"] == "2"
     assert url.params["sort"] == "published"
+    assert "tagIds" not in url.params
+
+
+def test_search_sends_one_tagids_field_per_tag():
+    seen = []
+
+    def handler(req):
+        seen.append(req.url)
+        return httpx.Response(200, text=LISTING)
+
+    c = _client(handler)
+    c.search(SearchQuery(channel="sexandsubmission", tags=("anal", "rope-bondage")))
+    url = seen[0]
+    assert url.params.get_list("tagIds") == ["anal", "rope-bondage"]
+    assert url.params["channelIds"] == "sexandsubmission"
+    assert "q" not in url.params
+
+
+def test_parse_channel_and_tag_lists():
+    channels = parse_channels((FIX / "channels.html").read_text())
+    tags = parse_tags((FIX / "tags.html").read_text())
+    assert len(channels) == 31 and len(tags) == 214
+    by_label = {c.label: c.value for c in channels}
+    # The value is what listings take as channelIds.
+    assert by_label["Sex And Submission"] == "sexandsubmission"
+    assert by_label["Edged and Bound"] == channel_slug("Edged and Bound")
+    t = {c.label: c.value for c in tags}
+    assert t["Gangbang"] == "gangbang" and t["69 Position"] == "69"
+    assert [c.label for c in tags] == sorted((c.label for c in tags), key=str.lower)
+
+
+def test_lists_are_fetched_from_index_pages():
+    pages = {"/channels": "channels.html", "/tag": "tags.html"}
+    seen = []
+
+    def handler(req):
+        seen.append(req.url.path)
+        return httpx.Response(200, text=(FIX / pages[req.url.path]).read_text())
+
+    c = _client(handler)
+    assert len(c.channels()) == 31 and len(c.tags()) == 214
+    assert seen == ["/channels", "/tag"]
 
 
 def test_search_by_model_url_uses_model_page():
@@ -143,7 +192,9 @@ def test_sanitize_html_removes_secrets():
         '<script data-member-id="100439166"> '
         "x.mp4?nva=1&token=abc123 a@b.com img.png?w=4&s=0123456789abcdef0123"
     )
+    raw += ' <p class="dropdown-header h6">SomeUser</p>'
     out = sanitize_html(raw)
+    assert "SomeUser" not in out
     secrets = ("SECRET1", "SECRET2", "100439165", "100439166", "abc123", "a@b.com")
     for secret in (*secrets, "0123456789abcdef0123"):
         assert secret not in out

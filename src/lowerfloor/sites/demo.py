@@ -8,7 +8,7 @@ from datetime import date, timedelta
 
 import httpx
 
-from ..core.models import DownloadOption, SearchPage, SearchQuery, Video
+from ..core.models import Choice, DownloadOption, SearchPage, SearchQuery, Video
 from ..core.site import SiteClient, register
 
 CHANNELS = ["Alpha Series", "Beta Series", "Gamma Series"]
@@ -75,6 +75,12 @@ class DemoClient(SiteClient):
         pages = max(1, -(-len(hits) // per_page))
         start = (q.page - 1) * per_page
         return SearchPage(hits[start : start + per_page], q.page, pages, last_page=q.page >= pages)
+
+    def channels(self) -> list[Choice]:
+        return [Choice(c, c) for c in CHANNELS]
+
+    def tags(self) -> list[Choice]:
+        return [Choice(t.replace("-", " ").title(), t) for t in TAGS]
 
     def download_options(self, video: Video) -> list[DownloadOption]:
         return [

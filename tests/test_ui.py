@@ -8,7 +8,7 @@ def test_search_check_and_download(qtbot, tmp_path):
     win = MainWindow(DemoClient())
     qtbot.addWidget(win)
     win.dest.setText(str(tmp_path))
-    win.q_channel.setText("Alpha")
+    win.q_channel.setEditText("Alpha")
     win.search_btn.click()
     qtbot.waitUntil(lambda: win.results.rowCount() > 0, timeout=3000)
 
@@ -188,3 +188,50 @@ def test_queue_speed_and_time_remaining(qtbot, tmp_path):
     job.encode_fps, job.eta = 47.3, 3600
     win._on_job_update(job)
     assert (q.item(0, 4).text(), q.item(0, 5).text()) == ("47.3 fps", "1:00:00")
+
+
+def test_channel_and_tag_dropdowns(qtbot, tmp_path, monkeypatch):
+    from lowerfloor.core import lists
+    from lowerfloor.core.models import Choice
+
+    monkeypatch.setattr(lists, "_path", lambda site, d=None: tmp_path / f"{site}-lists.json")
+    site = DemoClient()
+    win = MainWindow(site)
+    qtbot.addWidget(win)
+    # Before sign-in: no lists, typed text still works.
+    assert win.q_channel.count() == 1 and not win.q_tags.button.isEnabled()
+    win.q_channel.setEditText("alpha")
+    win.q_tags.edit.setText("Outdoor, sunset")
+    assert win.q_channel.value() == "alpha"
+    assert win.q_tags.values() == ((), ("Outdoor", "sunset"))
+
+    site.login("u", "p")
+    win._load_lists()
+    qtbot.waitUntil(lambda: win.q_channel.count() == 4, timeout=3000)
+    assert win.q_tags.button.isEnabled()
+    assert lists.load("demo") == (site.channels(), site.tags())  # cached for next start
+
+    win.q_channel.setCurrentIndex(win.q_channel.findText("Beta Series"))
+    assert win.q_channel.value() == "Beta Series"
+    win.q_channel.setCurrentIndex(0)
+    assert win.q_channel.value() is None  # "Any channel"
+    # Known tag names map to the site's values; unknown words are searched as text.
+    assert win.q_tags.values() == (("outdoor",), ("sunset",))
+
+    # Ticking tags in the dropdown fills the text box, keeping typed extras.
+    win.show()
+    win.q_tags.show_popup()
+    lst = win.q_tags.popup.list
+    item = next(lst.item(i) for i in range(lst.count()) if lst.item(i).text() == "Studio")
+    item.setCheckState(Qt.Checked)
+    assert win.q_tags.edit.text() == "Outdoor, Studio, sunset"
+    win.q_tags.popup._apply_filter("stu")
+    hidden = [lst.item(i).text() for i in range(lst.count()) if lst.item(i).isHidden()]
+    assert "Studio" not in hidden and "Outdoor" in hidden
+    win.q_tags.popup.hide()
+
+    # A fresh window starts with the cached lists.
+    win2 = MainWindow(DemoClient())
+    qtbot.addWidget(win2)
+    assert win2.q_channel.count() == 4
+    assert Choice("Studio", "studio") in win2.q_tags._choices

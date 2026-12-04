@@ -24,7 +24,7 @@ from urllib.parse import urljoin
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
-from ..core.models import DownloadOption, SearchPage, SearchQuery, Video
+from ..core.models import Choice, DownloadOption, SearchPage, SearchQuery, Video
 from ..core.site import AuthError, SiteClient, register
 
 BASE = "https://www.kink.com"
@@ -100,6 +100,40 @@ def parse_listing(page_html: str, page: int = 1) -> SearchPage:
         return SearchPage(videos, page, total, last_page=page >= total, raw_ids=ids)
     # No page links: the count is unknown, so keep going until a page is empty.
     return SearchPage(videos, page, None, last_page=not videos, raw_ids=ids)
+
+
+def _favorites(page_html: str, kind: str) -> list[tuple[LexborNode, str]]:
+    """Cards on the index pages each carry a favorite button with the site's ID."""
+    tree = LexborHTMLParser(page_html)
+    out, seen = [], set()
+    for fav in tree.css(f'.favorite-button[data-type="{kind}"][data-id]'):
+        value = (fav.attributes.get("data-id") or "").strip()
+        if value and value not in seen:
+            seen.add(value)
+            out.append((fav, value))
+    return out
+
+
+def parse_channels(page_html: str) -> list[Choice]:
+    """/channels: one card per channel. The ID is the listings' channelIds value."""
+    out = []
+    for fav, value in _favorites(page_html, "channel"):
+        card = fav.parent
+        while card is not None and "channel-thumbnail" not in (card.attributes.get("class") or ""):
+            card = card.parent
+        name = _text(card.css_first("a.h5")) if card else ""
+        out.append(Choice(name or value, value))
+    return sorted(out, key=lambda c: c.label.lower())
+
+
+def parse_tags(page_html: str) -> list[Choice]:
+    """/tag: one card per tag. The ID is the listings' tagIds value."""
+    out = []
+    for fav, value in _favorites(page_html, "tag"):
+        card = fav.parent
+        name = _text(card.css_first(".category-name")) if card else ""
+        out.append(Choice(name or value, value))
+    return sorted(out, key=lambda c: c.label.lower())
 
 
 def parse_shoot(page_html: str, shoot_id: str) -> tuple[Video, list[DownloadOption]]:
@@ -196,13 +230,14 @@ class KinkClient(SiteClient):
             resp = self.get(path, params={"page": query.page})
             perf = ""
         else:
-            words = [query.text, perf, *query.tags]
-            params: dict[str, str | int] = {"sort": "published", "page": query.page}
-            q = " ".join(w for w in words if w).strip()
+            params: list[tuple[str, str | int]] = [("sort", "published"), ("page", query.page)]
+            q = " ".join(w for w in (query.text, perf) if w).strip()
             if q:
-                params["q"] = q
+                params.append(("q", q))
             if query.channel:
-                params["channelIds"] = channel_slug(query.channel)
+                params.append(("channelIds", channel_slug(query.channel)))
+            # The site's own filter form sends one tagIds field per ticked tag.
+            params += [("tagIds", t) for t in query.tags]
             resp = self.get("/shoots", params=params)
         resp.raise_for_status()
         result = parse_listing(resp.text, query.page)
@@ -230,6 +265,16 @@ class KinkClient(SiteClient):
             f"A copy of the page with personal data removed was saved to:\n{path}"
         )
 
+    def channels(self) -> list[Choice]:
+        resp = self.get("/channels")
+        resp.raise_for_status()
+        return parse_channels(resp.text)
+
+    def tags(self) -> list[Choice]:
+        resp = self.get("/tag")
+        resp.raise_for_status()
+        return parse_tags(resp.text)
+
     def download_options(self, video: Video) -> list[DownloadOption]:
         self._require_session()
         resp = self.get(f"/shoot/{video.id}")
@@ -247,6 +292,8 @@ _SECRETS = [
     (re.compile(r'("?member_?id"?\s*[:=]\s*"?)\d+', re.I), r"\g<1>0"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "email@redacted"),
     (re.compile(r'("k"\s*:\s*")[0-9a-f]+'), r"\1REDACTED"),
+    # The account menu shows the member's username.
+    (re.compile(r'(class="dropdown-header[^"]*">)[^<]*'), r"\1member"),
 ]
 
 
