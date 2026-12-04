@@ -31,8 +31,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core import auth, encode, lists
-from ..core.downloads import QUALITY_PREFS, DownloadManager, Job, State, pick_option
+from ..core import auth, encode, lists, queue_store
+from ..core.downloads import (
+    ACTIVE,
+    FINISHED,
+    QUALITY_PREFS,
+    DownloadManager,
+    Job,
+    State,
+    pick_option,
+)
 from ..core.models import SearchPage, SearchQuery
 from ..core.site import SiteClient
 from .encode_widgets import EncodeProgressBar, EncodingOptions, format_duration
@@ -66,6 +74,8 @@ class MainWindow(QMainWindow):
             on_update=self.bridge.updated.emit,
         )
         self._job_rows: dict[int, int] = {}
+        self._job_keys: dict[int, tuple] = {}
+        self._queue_path = queue_store.default_path()
         self._encode_tools: encode.Tools | None = None
         self._query = SearchQuery()
         self._page: SearchPage | None = None
@@ -76,6 +86,10 @@ class MainWindow(QMainWindow):
         self._set_status("Not signed in")
         self._lists_cache_dir = None  # tests point this somewhere temporary
         self._apply_lists(*lists.load(site.name))
+        n = queue_store.load(self.downloads, self._queue_path)
+        self._update_queue_buttons()
+        if n:
+            self._set_status(f"Restored {n} items to the download queue")
 
     # -- layout -----------------------------------------------------------
     def _build_menu(self) -> None:
@@ -158,13 +172,43 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.table)
         split.addWidget(res)
 
+        qbox = QWidget()
+        ql = QVBoxLayout(qbox)
+        ql.setContentsMargins(0, 0, 0, 0)
+        controls = QHBoxLayout()
+        self.process_btn = QPushButton("Process / Resume")
+        self.process_btn.setToolTip("Start the queue, or carry on after Pause or Stop.")
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setToolTip("Pause downloads and compression where they are.")
+        self.stop_btn_q = QPushButton("Stop")
+        self.stop_btn_q.setToolTip(
+            "Stop everything. Interrupted items go back to Queued and start over\n"
+            "(a downloaded file only needs compressing again)."
+        )
+        self.clear_done_btn = QPushButton("Clear Completed")
+        self.clear_done_btn.setToolTip("Remove items that finished downloading (and compressing).")
+        self.clear_all_btn = QPushButton("Clear Download Queue")
+        self.clear_all_btn.setToolTip("Stop everything and empty the queue.")
+        self.process_btn.clicked.connect(self._queue_start)
+        self.pause_btn.clicked.connect(self._queue_pause)
+        self.stop_btn_q.clicked.connect(self._queue_stop)
+        self.clear_done_btn.clicked.connect(self._queue_clear_completed)
+        self.clear_all_btn.clicked.connect(lambda: self._queue_clear())
+        controls.addWidget(QLabel("Download queue"))
+        for w in (self.process_btn, self.pause_btn, self.stop_btn_q):
+            controls.addWidget(w)
+        controls.addStretch()
+        controls.addWidget(self.clear_done_btn)
+        controls.addWidget(self.clear_all_btn)
+        ql.addLayout(controls)
         self.queue = QTableWidget(0, 6)
         self.queue.setHorizontalHeaderLabels(
             ["Title", "Status", "Download", "Compress", "Speed", "Time Remaining"]
         )
         self.queue.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        split.addWidget(self.queue)
-        split.setSizes([500, 200])
+        ql.addWidget(self.queue)
+        split.addWidget(qbox)
+        split.setSizes([380, 320])
         root.addWidget(split, 1)
 
         # Download bar
@@ -186,7 +230,8 @@ class MainWindow(QMainWindow):
             "keeping resolution, frame rate and audio. One file is compressed at a time."
         )
         self.compress.toggled.connect(self._set_compress)
-        self.dl_btn = QPushButton("Download selected")
+        self.dl_btn = QPushButton("Add to Queue")
+        self.dl_btn.setToolTip("Add the ticked videos to the download queue.")
         self.dl_btn.clicked.connect(self._download_selected)
         for w in (QLabel("Save to"), self.dest, browse, QLabel("Simultaneous"), self.conc,
                   QLabel("Quality"), self.quality, self.compress, self.dl_btn):
@@ -397,7 +442,10 @@ class MainWindow(QMainWindow):
         def done(options):
             for opt in options:
                 self.downloads.enqueue(opt, dest)
-            self._set_status(f"Queued {len(options)} downloads")
+            self._save_queue()
+            self._update_queue_buttons()
+            hint = "" if self.downloads.running else " (press Process / Resume to start)"
+            self._set_status(f"Added {len(options)} to the queue{hint}")
 
         self._set_status("Finding download links…")
         self._bg(resolve, done)
@@ -415,10 +463,12 @@ class MainWindow(QMainWindow):
             bar.setFormat("0.00%")
             self.queue.setCellWidget(row, 2, bar)
             self.queue.setCellWidget(row, 3, EncodeProgressBar())
-        status = job.state.value + (f": {job.error}" if job.error else "")
-        self.queue.setItem(row, 1, QTableWidgetItem(status))
+        self.queue.item(row, 0).setText(job.target.name)  # ".x265" once compressed
+        self.queue.setItem(row, 1, QTableWidgetItem(job.status))
         bar: QProgressBar = self.queue.cellWidget(row, 2)
-        done = job.state in (State.DONE, State.SKIPPED, State.WAITING_ENCODE, State.ENCODING)
+        done = job.downloaded or job.state in (
+            State.DONE, State.SKIPPED, State.WAITING_ENCODE, State.ENCODING
+        )
         fraction = min(job.received / job.total, 1.0) if job.total else (1.0 if done else None)
         if fraction is not None:
             bar.setValue(int(10_000 * fraction))
@@ -440,6 +490,82 @@ class MainWindow(QMainWindow):
             item = QTableWidgetItem(text)
             item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.queue.setItem(row, col, item)
+
+        # Save when an item changes state (not on every progress tick).
+        key = (job.state, job.downloaded, str(job.target))
+        if self._job_keys.get(job.id) != key:
+            self._job_keys[job.id] = key
+            self._save_queue()
+            self._update_queue_buttons()
+
+    # -- queue controls ---------------------------------------------------
+    def _queue_start(self) -> None:
+        self.downloads.start()
+        self._update_queue_buttons()
+        self._set_status("Processing the download queue")
+
+    def _queue_pause(self) -> None:
+        self.downloads.pause()
+        self._update_queue_buttons()
+        self._set_status("Download queue paused")
+
+    def _queue_stop(self) -> None:
+        self.downloads.stop()
+        self._update_queue_buttons()
+        self._set_status("Download queue stopped")
+
+    def _queue_clear_completed(self) -> None:
+        removed = self.downloads.clear_completed()
+        self._rebuild_queue()
+        self._set_status(f"Removed {len(removed)} completed items")
+
+    def _queue_clear(self, confirm: bool = True) -> None:
+        jobs = self.downloads.jobs()
+        busy = any(j.state in ACTIVE for j in jobs)
+        if confirm and busy and QMessageBox.question(
+            self, "Clear download queue",
+            "This stops the downloads and compression in progress and removes "
+            "everything from the queue. Continue?",
+        ) != QMessageBox.Yes:
+            return
+        self.downloads.clear()
+        self._rebuild_queue()
+        self._set_status("Download queue cleared")
+
+    def _rebuild_queue(self) -> None:
+        self.queue.setRowCount(0)
+        self._job_rows.clear()
+        self._job_keys.clear()
+        for job in self.downloads.jobs():
+            self._on_job_update(job)
+        self._save_queue()
+        self._update_queue_buttons()
+
+    def _update_queue_buttons(self) -> None:
+        dm = self.downloads
+        jobs = dm.jobs()
+        waiting = any(j.state is State.QUEUED for j in jobs)
+        paused = any(j.state is State.PAUSED for j in jobs)
+        can_start = (not dm.running and waiting) or (dm.paused and (paused or waiting))
+        self.process_btn.setEnabled(can_start)
+        self.pause_btn.setEnabled(dm.running and not dm.paused)
+        self.stop_btn_q.setEnabled(dm.running)
+        self.clear_done_btn.setEnabled(any(j.state in FINISHED for j in jobs))
+        self.clear_all_btn.setEnabled(bool(jobs))
+
+    def _save_queue(self) -> None:
+        try:
+            queue_store.save(self.downloads.jobs(), self._queue_path)
+        except OSError as e:
+            self._set_status(f"Couldn't save the download queue: {e}")
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        # Save first: anything in progress is restarted next time.
+        self._save_queue()
+        self.downloads.stop()
+        self.downloads.wait_idle(5)  # let ffmpeg and partial downloads shut down
+        self._save_queue()
+        super().closeEvent(event)
 
     # -- helpers ----------------------------------------------------------
     def _bg(self, fn, on_done, on_fail_extra=None) -> None:

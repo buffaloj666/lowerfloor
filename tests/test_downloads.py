@@ -28,7 +28,7 @@ def test_respects_concurrency_limit(tmp_path):
         return httpx.Response(200, content=b"abc")
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    dm = DownloadManager(client, max_concurrent=2)
+    dm = DownloadManager(client, max_concurrent=2, autostart=True)
     jobs = [dm.enqueue(_opt(i), tmp_path) for i in range(6)]
     assert dm.wait_idle(5)
     assert peak == 2
@@ -40,7 +40,7 @@ def test_resumes_partial_file(tmp_path):
     site = DemoClient()
     video = site.search(SearchQuery()).videos[0]
     opt = site.download_options(video)[0]
-    dm = DownloadManager(site.http)
+    dm = DownloadManager(site.http, autostart=True)
     target = build_target(tmp_path, opt)
     target.parent.mkdir(parents=True)
     part = target.with_name(target.name + ".part")
@@ -53,7 +53,7 @@ def test_resumes_partial_file(tmp_path):
 
 def test_skips_existing(tmp_path):
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
-    dm = DownloadManager(client)
+    dm = DownloadManager(client, autostart=True)
     opt = _opt(1, size=3)
     target = tmp_path / "Chan" / "undated - Video 1.mp4"
     target.parent.mkdir()
@@ -65,7 +65,7 @@ def test_skips_existing(tmp_path):
 
 def test_non_retryable_error_fails(tmp_path):
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(403)))
-    dm = DownloadManager(client, retries=0)
+    dm = DownloadManager(client, retries=0, autostart=True)
     job = dm.enqueue(_opt(1), tmp_path)
     assert dm.wait_idle(5)
     assert job.state is State.FAILED
@@ -128,7 +128,7 @@ def test_compress_reports_fps_and_time_remaining(tmp_path):
             seen.append((job.encode_fps, job.eta))
 
     ok = httpx.MockTransport(lambda r: httpx.Response(200, content=b"x"))
-    dm = DownloadManager(httpx.Client(transport=ok), post_process=fake)
+    dm = DownloadManager(httpx.Client(transport=ok), post_process=fake, autostart=True)
     job = dm.enqueue(_opt(1), tmp_path)
     assert dm.wait_idle(10)
     fps, left = seen[-1]
