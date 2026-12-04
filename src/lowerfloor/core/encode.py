@@ -135,6 +135,9 @@ class EncodeSettings:
     bitrate_kbps: int = 5000  # VBR: target video bitrate
     crf: float = 28.0  # CRF: x265's own default; lower = better quality, bigger file
     two_pass: bool = False  # VBR modes only
+    # Two-pass only: run pass 1 with x265's fast first-pass settings
+    # (--no-slow-firstpass). Much quicker; pass 2 still uses the chosen preset.
+    turbo_first_pass: bool = False
 
     @property
     def passes(self) -> int:
@@ -182,9 +185,10 @@ def build_commands(
     # A bare file name: ffmpeg runs inside the work folder, so no drive-letter
     # colon (Windows) can confuse x265's "key=value:key=value" option parsing.
     stats_arg = f"stats={stats.name}"
+    turbo = ":slow-firstpass=0" if s.turbo_first_pass else ""
     first = [
         *head, "-map", "0:v:0", *video,
-        "-x265-params", f"pass=1:{stats_arg}:log-level=error",
+        "-x265-params", f"pass=1:{stats_arg}{turbo}:log-level=error",
         "-an", "-f", "null", *tail, os.devnull,
     ]
     second = [

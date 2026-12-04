@@ -126,7 +126,8 @@ def test_fixed_bitrate_two_pass_reports_both_passes(tmp_path):
     before = _ffprobe(src)
     seen = []
     settings = encode.EncodeSettings(
-        mode=encode.Mode.VBR, bitrate_kbps=500, two_pass=True, preset="veryfast"
+        mode=encode.Mode.VBR, bitrate_kbps=500, two_pass=True, preset="veryfast",
+        turbo_first_pass=True,
     )
     encode.encode(TOOLS, src, settings, on_progress=lambda *a: seen.append(a))
     after = _ffprobe(src)
@@ -168,6 +169,10 @@ def test_commands_follow_settings(tmp_path):
     assert "pass=1:stats=x265.log" in first[first.index("-x265-params") + 1]
     assert "-an" in first and first[-1] == os.devnull
     assert "pass=2:stats=x265.log" in second[second.index("-x265-params") + 1]
+    assert "slow-firstpass" not in first[first.index("-x265-params") + 1]
+    first, second = cmds(two_pass=True, turbo_first_pass=True)
+    assert "slow-firstpass=0" in first[first.index("-x265-params") + 1]
+    assert "slow-firstpass" not in second[second.index("-x265-params") + 1]
     with pytest.raises(encode.EncodeError):
         cmds(preset="warp-speed")
 

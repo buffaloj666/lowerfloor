@@ -123,9 +123,17 @@ def test_encoding_options_follow_type_and_compress_toggle(qtbot, monkeypatch):
     opts.mode.setCurrentIndex(opts.mode.findData(encode.Mode.VBR))
     opts.preset.setCurrentText("Slow")
     opts.bitrate.setValue(3000)
+    opts.two_pass.setChecked(False)
+    assert not opts.turbo.isEnabled()
+    opts.turbo.setChecked(True)
+    assert not opts.settings().turbo_first_pass  # ignored without two-pass
     opts.two_pass.setChecked(True)
+    assert opts.turbo.isEnabled()
     s = opts.settings()
     assert (s.mode, s.preset, s.bitrate_kbps, s.passes) == (encode.Mode.VBR, "slow", 3000, 2)
+    assert s.turbo_first_pass
+    opts.mode.setCurrentIndex(opts.mode.findData(encode.Mode.CRF))
+    assert not opts.turbo.isVisible() and not opts.settings().turbo_first_pass
     win.compress.setChecked(False)
 
 
