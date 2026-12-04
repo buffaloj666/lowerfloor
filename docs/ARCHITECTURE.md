@@ -56,6 +56,29 @@ Rules that keep it extensible:
 - Skips files that already exist with the expected size.
 - Filenames from a template, default `{channel}/{date} - {title} - {first 4 performers} ({quality}).{ext}`, e.g. `Sex And Submission/2026-08-28 - Title - Iris Leon, Codey Steele (4K).mp4`. Long titles are shortened to keep names under 200 characters.
 
+## Optional compression
+
+"Compress files after downloading" re-encodes each finished file with ffmpeg's
+libx265, keeping resolution, frame rate and audio (copied). The *Encoding
+options* section sets how:
+
+- **Preset**: ultrafast … placebo (default Medium).
+- **Encode type**:
+  - *Variable Bit Rate (Ratio)* (default): a % of the source video bitrate, 60% by default.
+  - *Variable Bit Rate*: a fixed kb/s target.
+  - *CRF*: constant quality, 0 to 51 (default 28).
+- **Two-pass**: VBR modes only. The Compress bar fills blue for pass 1, then green over it for pass 2.
+
+Settings are read when each file starts compressing. It runs through
+`DownloadManager.post_process` (`core/encode.py`):
+
+- One compression at a time, in the order downloads finish.
+- A file keeps its download slot until it has been compressed, so with
+  "Simultaneous = 2" the next download starts when a compression finishes.
+- It writes `name.encoding.mp4`, then replaces the original only on success.
+- ffmpeg runs at lower CPU priority. It uses the system's ffmpeg, which must
+  include libx265.
+
 ## Being a good citizen
 
 - Only uses the site's own member download links, with the user's own session.
