@@ -100,6 +100,12 @@ class EncodingOptions(QGroupBox):
         self.crf.setToolTip("Quality: lower is better and larger. x265's default is 28.")
         self.two_pass = QCheckBox("Two-pass encoding")
         self.two_pass.setToolTip("Better quality at the same bitrate; takes about twice as long.")
+        self.turbo = QCheckBox("Turbo first pass")
+        self.turbo.setToolTip(
+            "Runs the first pass with faster settings, so two-pass takes much less "
+            "time. The second pass still uses the preset above. Quality is "
+            "usually about the same."
+        )
 
         self._rows: dict[str, tuple[QLabel, QWidget]] = {}
         form = QFormLayout(self)
@@ -117,6 +123,11 @@ class EncodingOptions(QGroupBox):
         row.addWidget(self.two_pass)
         row.addStretch()
         form.addRow("", row)
+        turbo_row = QHBoxLayout()
+        turbo_row.addSpacing(24)  # indented under "Two-pass encoding"
+        turbo_row.addWidget(self.turbo)
+        turbo_row.addStretch()
+        form.addRow("", turbo_row)
 
         # Load saved values (defaults: Medium, VBR (Ratio) at 60%).
         st = self._store
@@ -126,10 +137,11 @@ class EncodingOptions(QGroupBox):
         self.bitrate.setValue(int(st.value("enc/bitrate", d.bitrate_kbps)))
         self.crf.setValue(float(st.value("enc/crf", d.crf)))
         self.two_pass.setChecked(st.value("enc/two_pass", "false") == "true")
+        self.turbo.setChecked(st.value("enc/turbo_first_pass", "false") == "true")
 
         for sig in (self.preset.currentIndexChanged, self.mode.currentIndexChanged,
                     self.ratio.valueChanged, self.bitrate.valueChanged,
-                    self.crf.valueChanged, self.two_pass.toggled):
+                    self.crf.valueChanged, self.two_pass.toggled, self.turbo.toggled):
             sig.connect(self._changed)
         self._update_visibility()
 
@@ -141,6 +153,7 @@ class EncodingOptions(QGroupBox):
             bitrate_kbps=self.bitrate.value(),
             crf=self.crf.value(),
             two_pass=self.two_pass.isChecked(),
+            turbo_first_pass=self.turbo.isChecked() and self.turbo.isEnabled(),
         )
 
     def _changed(self, *_) -> None:
@@ -151,6 +164,7 @@ class EncodingOptions(QGroupBox):
         self._store.setValue("enc/bitrate", s.bitrate_kbps)
         self._store.setValue("enc/crf", s.crf)
         self._store.setValue("enc/two_pass", "true" if s.two_pass else "false")
+        self._store.setValue("enc/turbo_first_pass", "true" if self.turbo.isChecked() else "false")
         self._update_visibility()
 
     def _update_visibility(self) -> None:
@@ -164,3 +178,6 @@ class EncodingOptions(QGroupBox):
             lbl.setVisible(shown[key])
             widget.setVisible(shown[key])
         self.two_pass.setVisible(mode != Mode.CRF)
+        # Only available when two-pass is on.
+        self.turbo.setVisible(mode != Mode.CRF)
+        self.turbo.setEnabled(mode != Mode.CRF and self.two_pass.isChecked())

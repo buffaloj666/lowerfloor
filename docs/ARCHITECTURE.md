@@ -68,6 +68,7 @@ options* section sets how:
   - *Variable Bit Rate*: a fixed kb/s target.
   - *CRF*: constant quality, 0 to 51 (default 28).
 - **Two-pass**: VBR modes only. The Compress bar fills blue for pass 1, then green over it for pass 2.
+- **Turbo first pass**: available when two-pass is on. Pass 1 runs with x265's fast first-pass settings (`slow-firstpass=0`); pass 2 still uses the chosen preset. Saves the most time on the slower presets.
 
 Settings are read when each file starts compressing. It runs through
 `DownloadManager.post_process` (`core/encode.py`):
