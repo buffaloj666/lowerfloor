@@ -65,6 +65,11 @@ Rules that keep it extensible:
 - **Clear Completed** removes *Done* and *Already exists* items. With
   compression on, an item is only *Done* after it has been compressed.
   **Clear Download Queue** stops everything and empties the queue.
+- Right-click an item (or several selected items) and choose **Remove from
+  queue**. A running item is stopped first and its partial download deleted;
+  a finished download stays on disk.
+- **Process / Resume** asks for confirmation when no account is signed in
+  and some items still need downloading.
 - The queue is saved to `queue.json` in the app's data folder
   (`~/.local/share/lowerfloor/` on Linux) whenever an item changes state, and
   restored at startup with the same rules as Stop. The queue does not start by

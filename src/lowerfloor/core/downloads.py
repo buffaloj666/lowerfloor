@@ -247,6 +247,20 @@ class DownloadManager:
                 job.state = State.CANCELLED
         self._emit(job)
 
+    def remove(self, job_id: int) -> Job | None:
+        """Take one item off the queue, stopping it first if it's running.
+
+        A partly downloaded file is deleted; a finished download is kept.
+        """
+        with self._lock:
+            job = self._jobs.pop(job_id, None)
+            if job is not None and job.id in self._active:
+                job._abort_reason = "remove"
+                job._abort.set()
+        with self._post_cv:
+            self._post_cv.notify_all()
+        return job
+
     def clear(self) -> None:
         """Stop everything and empty the queue."""
         self.stop()
@@ -367,7 +381,9 @@ class DownloadManager:
 
     def _handle_abort(self, job: Job) -> None:
         part = job.target.with_name(job.target.name + ".part")
-        if job._abort_reason == "cancel":
+        if job._abort_reason in ("cancel", "remove"):
+            if job._abort_reason == "remove" and not job.downloaded:
+                part.unlink(missing_ok=True)
             job.state = State.CANCELLED
             return
         # Stopped: back to the queue, to start over when it's processed again.

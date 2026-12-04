@@ -210,3 +210,29 @@ def test_unreadable_queue_file_is_ignored(tmp_path):
     path = tmp_path / "queue.json"
     path.write_text("{not json")
     assert queue_store.load(DownloadManager(httpx.Client()), path) == 0
+
+
+def test_remove_a_running_download(tmp_path):
+    server = SlowServer()
+    dm = DownloadManager(httpx.Client(transport=httpx.MockTransport(server)), autostart=True)
+    dm.max_concurrent = 1
+    a, b = dm.enqueue(_opt(1), tmp_path), dm.enqueue(_opt(2), tmp_path)
+    assert _wait(lambda: a.received >= 2 * CHUNK)
+    assert dm.remove(a.id) is a
+    assert dm.wait_idle(10)
+    assert dm.jobs() == [b] and b.state is State.DONE  # the next one took its slot
+    assert not a.target.exists()
+    assert not a.target.with_name(a.target.name + ".part").exists()
+
+
+def test_remove_while_compressing_keeps_no_partial_output(tmp_path):
+    enc = FakeEncoder()
+    server = SlowServer(delay=0)
+    dm = DownloadManager(
+        httpx.Client(transport=httpx.MockTransport(server)), post_process=enc, autostart=True
+    )
+    job = dm.enqueue(_opt(1), tmp_path)
+    assert _wait(lambda: job.state is State.ENCODING)
+    dm.remove(job.id)
+    assert dm.wait_idle(5) and dm.jobs() == []
+    assert job.target.exists()  # the finished download stays on disk
