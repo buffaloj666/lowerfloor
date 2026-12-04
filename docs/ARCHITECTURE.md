@@ -99,7 +99,8 @@ Worked out from pages the account owner saved from their own session
 |---|---|
 | Search / browse | `/shoots?q=…&channelIds=<slug>&sort=published&page=N` (channel slug is the name with spaces and punctuation removed, e.g. `sexandsubmission`) |
 | Browse a performer | `/model/<id>/<slug>?page=N` when the user pastes a model-page URL or ID; otherwise the name goes into `q` |
-| Tags | Added to `q` for now (no tag filter parameter confirmed yet) |
+| Tags | One `tagIds=<id>` field per tag, as the site's own filter form sends them. Typed words that aren't a known tag go into `q` |
+| Channel and tag dropdowns | `/channels` and `/tag`: each card's favorite button has `data-type="channel"` / `"tag"` and `data-id` (the `channelIds` / `tagIds` value). Loaded after sign-in and cached in `~/.cache/lowerfloor/kink-lists.json` |
 | Date range | Filtered on our side, because listings don't take dates |
 | Result cards | `div.shoot-thumbnail`: title, performers, channel, date |
 | Page count | The `.pagination` links' `data-page` values |

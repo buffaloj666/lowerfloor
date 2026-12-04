@@ -7,7 +7,7 @@ from http.cookiejar import CookieJar
 
 import httpx
 
-from .models import DownloadOption, SearchPage, SearchQuery, Video
+from .models import Choice, DownloadOption, SearchPage, SearchQuery, Video
 from .ratelimit import RateLimiter
 
 USER_AGENT = "LowerFloor/0.1 (personal download manager)"
@@ -59,6 +59,13 @@ class SiteClient(ABC):
 
     @abstractmethod
     def download_options(self, video: Video) -> list[DownloadOption]: ...
+
+    # Optional: lists for the Channel and Tags dropdowns. Called after sign-in.
+    def channels(self) -> list[Choice]:
+        return []
+
+    def tags(self) -> list[Choice]:
+        return []
 
 
 _REGISTRY: dict[str, type[SiteClient]] = {}

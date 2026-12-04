@@ -31,11 +31,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core import auth, encode
+from ..core import auth, encode, lists
 from ..core.downloads import QUALITY_PREFS, DownloadManager, Job, pick_option
 from ..core.models import SearchPage, SearchQuery
 from ..core.site import SiteClient
 from .encode_widgets import EncodeProgressBar, EncodingOptions
+from .pickers import ChannelPicker, TagPicker
 from .results_model import ResultsModel
 from .workers import run_async
 
@@ -73,6 +74,8 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._build_ui()
         self._set_status("Not signed in")
+        self._lists_cache_dir = None  # tests point this somewhere temporary
+        self._apply_lists(*lists.load(site.name))
 
     # -- layout -----------------------------------------------------------
     def _build_menu(self) -> None:
@@ -96,9 +99,9 @@ class MainWindow(QMainWindow):
         # Search panel
         box = QGroupBox("Search")
         form = QFormLayout(box)
-        self.q_channel = QLineEdit(placeholderText="Channel / series")
+        self.q_channel = ChannelPicker()
         self.q_performer = QLineEdit(placeholderText="Performer name, or their model page URL")
-        self.q_tags = QLineEdit(placeholderText="Comma-separated tags")
+        self.q_tags = TagPicker()
         dates = QHBoxLayout()
         self.use_dates = QCheckBox("Between")
         self.d_from = QDateEdit(QDate.currentDate().addYears(-1), calendarPopup=True)
@@ -212,6 +215,7 @@ class MainWindow(QMainWindow):
                     == QMessageBox.Yes:
                 auth.save_password(self.site.name, user, pw)
             self._set_status(f"Signed in as {user}")
+            self._load_lists()
 
         self._bg(lambda: self.site.login(user, pw), done)
 
@@ -226,6 +230,7 @@ class MainWindow(QMainWindow):
         def done(n):
             state = "signed in" if self.site.is_logged_in() else "no login cookie found"
             self._set_status(f"Loaded {n} cookies from {browser} ({state})")
+            self._load_lists()
 
         self._bg(load, done)
 
@@ -237,13 +242,41 @@ class MainWindow(QMainWindow):
         self.site.use_cookies(jar)
         state = "signed in" if self.site.is_logged_in() else "no login cookie found"
         self._set_status(f"Loaded {len(list(jar))} cookies from file ({state})")
+        self._load_lists()
+
+    # -- channel / tag lists ------------------------------------------------
+    def _load_lists(self) -> None:
+        """Fetch the site's channel and tag lists for the dropdowns (in the background)."""
+        if not self.site.is_logged_in():
+            return
+        site = self.site
+
+        def fetch():
+            return site.channels(), site.tags()
+
+        def done(result):
+            channels, tags = result
+            if channels or tags:
+                self._apply_lists(channels, tags)
+                lists.save(site.name, channels, tags, self._lists_cache_dir)
+
+        def failed(msg: str):
+            # Not fatal: the fields still take typed text.
+            self._set_status(f"Couldn't load the channel and tag lists: {msg}")
+
+        self._tasks.append(run_async(fetch, done, failed))
+
+    def _apply_lists(self, channels, tags) -> None:
+        self.q_channel.set_choices(channels)
+        self.q_tags.set_choices(tags)
 
     # -- search -----------------------------------------------------------
     def _search(self, page: int) -> None:
         """Start a new search; results replace the list."""
-        tags = tuple(t.strip() for t in self.q_tags.text().split(",") if t.strip())
+        tags, other_words = self.q_tags.values()  # unknown tags become search words
         self._query = SearchQuery(
-            channel=self.q_channel.text().strip() or None,
+            text=" ".join(other_words),
+            channel=self.q_channel.value(),
             performer=self.q_performer.text().strip() or None,
             tags=tags,
             date_from=self.d_from.date().toPython() if self.use_dates.isChecked() else None,
