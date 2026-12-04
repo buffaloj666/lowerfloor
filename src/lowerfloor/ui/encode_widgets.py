@@ -22,6 +22,12 @@ PASS1_COLOR = QColor("#4a90d9")  # blue
 PASS2_COLOR = QColor("#3bb273")  # green, drawn over pass 1
 
 
+def set_pass_colors(pass1: QColor, pass2: QColor) -> None:
+    """Used by the theme so the Compress bar matches it."""
+    global PASS1_COLOR, PASS2_COLOR
+    PASS1_COLOR, PASS2_COLOR = pass1, pass2
+
+
 class EncodeProgressBar(QWidget):
     """Progress for the compress step.
 
