@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -206,6 +207,10 @@ class MainWindow(QMainWindow):
             ["Title", "Status", "Download", "Compress", "Speed", "Time Remaining"]
         )
         self.queue.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.queue.setSelectionBehavior(QTableWidget.SelectRows)
+        self.queue.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.queue.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.queue.customContextMenuRequested.connect(self._queue_menu)
         ql.addWidget(self.queue)
         split.addWidget(qbox)
         split.setSizes([400, 300])
@@ -499,7 +504,25 @@ class MainWindow(QMainWindow):
             self._update_queue_buttons()
 
     # -- queue controls ---------------------------------------------------
+    def _ask(self, title: str, text: str) -> bool:
+        """Yes/No question (default No). Tests replace this."""
+        return QMessageBox.question(
+            self, title, text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        ) == QMessageBox.Yes
+
     def _queue_start(self) -> None:
+        needs_site = any(
+            j.state in (State.QUEUED, State.PAUSED) and not j.downloaded
+            for j in self.downloads.jobs()
+        )
+        if needs_site and not self.site.is_logged_in() and not self._ask(
+            "Not signed in",
+            "Your account hasn't been signed in yet (no browser cookies have been "
+            "loaded), so downloads will probably fail.\n\n"
+            "Choose No to sign in first with Account > Use browser session.\n"
+            "Continue processing the queue anyway?",
+        ):
+            return
         self.downloads.start()
         self._update_queue_buttons()
         self._set_status("Processing the download queue")
@@ -513,6 +536,27 @@ class MainWindow(QMainWindow):
         self.downloads.stop()
         self._update_queue_buttons()
         self._set_status("Download queue stopped")
+
+    def _queue_menu(self, pos) -> None:
+        row = self.queue.rowAt(pos.y())
+        if row < 0:
+            return
+        if row not in {i.row() for i in self.queue.selectedIndexes()}:
+            self.queue.selectRow(row)
+        rows = sorted({i.row() for i in self.queue.selectedIndexes()})
+        menu = QMenu(self)
+        label = "Remove from queue" if len(rows) == 1 else f"Remove {len(rows)} items from queue"
+        remove = menu.addAction(label)
+        remove.triggered.connect(lambda: self._queue_remove_rows(rows))
+        menu.exec(self.queue.viewport().mapToGlobal(pos))
+
+    def _queue_remove_rows(self, rows: list[int]) -> None:
+        by_row = {r: jid for jid, r in self._job_rows.items()}
+        for r in rows:
+            if r in by_row:
+                self.downloads.remove(by_row[r])
+        self._rebuild_queue()
+        self._set_status(f"Removed {len(rows)} item{'s' if len(rows) != 1 else ''} from the queue")
 
     def _queue_clear_completed(self) -> None:
         removed = self.downloads.clear_completed()

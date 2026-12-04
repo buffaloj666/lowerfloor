@@ -21,6 +21,7 @@ def test_search_check_and_download(qtbot, tmp_path):
     assert win.queue.item(0, 1).text() == "Queued"  # added, not started
     assert not list(tmp_path.rglob("*.mp4"))
     assert win.process_btn.isEnabled()
+    win.site.login("u", "p")  # signed in, so no warning
     win.process_btn.click()
     assert win.downloads.wait_idle(10)
     files = list(tmp_path.rglob("*.mp4"))
@@ -97,6 +98,7 @@ def test_compress_progress_column(qtbot, tmp_path):
     win.results.setData(win.results.index(0, 0), Qt.Checked.value, Qt.CheckStateRole)
     win.dl_btn.click()
     qtbot.waitUntil(lambda: win.queue.rowCount() == 1, timeout=3000)
+    win.site.login("u", "p")  # signed in, so no warning
     win.process_btn.click()
     assert win.downloads.wait_idle(10)
     qtbot.waitUntil(lambda: win.queue.cellWidget(0, 3).text == "100.00%", timeout=3000)
@@ -260,6 +262,7 @@ def test_queue_buttons_and_saved_queue(qtbot, tmp_path):
     assert win.process_btn.isEnabled() and not win.pause_btn.isEnabled()
     assert queue_store.default_path().exists()  # saved as soon as items are added
 
+    win.site.login("u", "p")  # signed in, so no warning
     win.process_btn.click()
     assert win.pause_btn.isEnabled() and win.stop_btn_q.isEnabled()
     assert win.downloads.wait_idle(10)
@@ -291,3 +294,51 @@ def test_clear_queue_button(qtbot, tmp_path):
     qtbot.waitUntil(lambda: win.queue.rowCount() == 1, timeout=3000)
     win.clear_all_btn.click()  # nothing in progress, so no confirmation needed
     assert win.queue.rowCount() == 0 and not win.clear_all_btn.isEnabled()
+
+
+def _queue_one(qtbot, win, tmp_path, rows=1):
+    win.dest.setText(str(tmp_path))
+    win.search_btn.click()
+    qtbot.waitUntil(lambda: win.results.rowCount() > 0, timeout=3000)
+    for row in range(rows):
+        win.results.setData(win.results.index(row, 0), Qt.Checked.value, Qt.CheckStateRole)
+    win.dl_btn.click()
+    qtbot.waitUntil(lambda: win.queue.rowCount() == rows, timeout=3000)
+
+
+def test_process_warns_when_not_signed_in(qtbot, tmp_path):
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    _queue_one(qtbot, win, tmp_path)
+    asked = []
+    win._ask = lambda title, text: asked.append(title) or False  # "No"
+    win.process_btn.click()
+    assert asked == ["Not signed in"] and not win.downloads.running
+    assert win.queue.item(0, 1).text() == "Queued"
+
+    win._ask = lambda title, text: asked.append(title) or True  # "Yes"
+    win.process_btn.click()
+    assert len(asked) == 2 and win.downloads.running
+    assert win.downloads.wait_idle(10)
+
+    # Signed in: no question.
+    win2 = MainWindow(DemoClient())
+    qtbot.addWidget(win2)
+    win2.site.login("u", "p")
+    win2._ask = lambda *a: asked.append("again") or False
+    win2.process_btn.setEnabled(True)
+    win2._queue_start()
+    assert "again" not in asked
+
+
+def test_remove_items_from_queue(qtbot, tmp_path):
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    _queue_one(qtbot, win, tmp_path, rows=3)
+    first, second, third = win.downloads.jobs()
+    win._queue_remove_rows([1])
+    assert win.downloads.jobs() == [first, third] and win.queue.rowCount() == 2
+    assert win.queue.item(1, 0).text() == third.target.name
+    win.queue.selectAll()
+    win._queue_remove_rows([0, 1])
+    assert win.downloads.jobs() == [] and win.queue.rowCount() == 0
