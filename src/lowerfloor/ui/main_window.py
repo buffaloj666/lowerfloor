@@ -208,7 +208,7 @@ class MainWindow(QMainWindow):
         self.queue.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         ql.addWidget(self.queue)
         split.addWidget(qbox)
-        split.setSizes([380, 320])
+        split.setSizes([400, 300])
         root.addWidget(split, 1)
 
         # Download bar
@@ -236,7 +236,7 @@ class MainWindow(QMainWindow):
         for w in (QLabel("Save to"), self.dest, browse, QLabel("Simultaneous"), self.conc,
                   QLabel("Quality"), self.quality, self.compress, self.dl_btn):
             bar.addWidget(w)
-        root.addLayout(bar)
+        rl.addLayout(bar)  # under the search results, above the queue controls
         self.enc_options = EncodingOptions(self.settings)
         root.addWidget(self.enc_options)
         self.enc_options.setEnabled(False)
