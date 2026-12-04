@@ -17,6 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .downloads import x265_name
+
 DEFAULT_RATIO = 0.60
 
 
@@ -198,7 +200,22 @@ def build_commands(
     return [first, second]
 
 
-def _run_pass(cmd, duration, report, cancel, cwd) -> None:
+def _suspend(proc: subprocess.Popen, suspend: bool) -> None:
+    """Pause or continue a running process (for the queue's Pause button)."""
+    if os.name == "nt":
+        import ctypes
+
+        ntdll = ctypes.WinDLL("ntdll")
+        fn = ntdll.NtSuspendProcess if suspend else ntdll.NtResumeProcess
+        fn(ctypes.c_void_p(int(proc._handle)))  # type: ignore[attr-defined]
+    else:
+        import signal
+
+        os.kill(proc.pid, signal.SIGSTOP if suspend else signal.SIGCONT)
+
+
+def _run_pass(cmd, duration, report, cancel, cwd, gate=None) -> None:
+    """Run one ffmpeg pass. `gate`, if given, is cleared while paused."""
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env(), cwd=cwd,
         # Run below normal priority so the desktop stays responsive.
@@ -209,6 +226,29 @@ def _run_pass(cmd, duration, report, cancel, cwd) -> None:
         target=lambda: stderr_lines.extend(proc.stderr), daemon=True  # type: ignore[arg-type]
     )
     err_reader.start()
+    done = threading.Event()
+
+    def watch() -> None:
+        # Pause/resume and cancel, even while ffmpeg is suspended and silent.
+        suspended = False
+        while not done.wait(0.2) and proc.poll() is None:
+            if cancel is not None and cancel.is_set():
+                if suspended:
+                    _suspend(proc, False)
+                proc.terminate()
+                return
+            want = gate is not None and not gate.is_set()
+            if want != suspended:
+                try:
+                    _suspend(proc, want)
+                    suspended = want
+                except OSError:
+                    return
+        if suspended and proc.poll() is None:
+            _suspend(proc, False)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
     fps: float | None = None
     try:
         for line in proc.stdout:  # type: ignore[union-attr]
@@ -225,9 +265,11 @@ def _run_pass(cmd, duration, report, cancel, cwd) -> None:
                 report(min(int(value) / 1_000_000 / duration, 1.0), fps)
         proc.wait()
     finally:
+        done.set()
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        watcher.join(timeout=2)
     err_reader.join(timeout=2)
     if cancel is not None and cancel.is_set():
         raise EncodeError("Cancelled")
@@ -241,8 +283,13 @@ def encode(
     settings: EncodeSettings | None = None,
     on_progress: Progress | None = None,
     cancel: threading.Event | None = None,
+    gate: threading.Event | None = None,
 ) -> Path:
-    """Re-encode `src` in place (via a temp file). Returns the final path."""
+    """Re-encode `src`, replacing it with `<stem>.x265<ext>`. Returns that path.
+
+    `gate`, if given, is cleared while the queue is paused: ffmpeg is suspended
+    until it is set again.
+    """
     import tempfile
 
     s = settings or EncodeSettings()
@@ -257,25 +304,32 @@ def encode(
                     if on_progress:
                         on_progress(fraction, number, total, fps)
 
-                _run_pass(cmd, info.duration, report, cancel, workdir)
+                _run_pass(cmd, info.duration, report, cancel, workdir, gate)
                 report(1.0)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
     if not tmp.exists():
         raise EncodeError("ffmpeg didn't produce an output file")
-    tmp.replace(src)
-    return src
+    final = x265_name(src)
+    tmp.replace(final)
+    if final != src:
+        src.unlink(missing_ok=True)
+    return final
+
 
 
 def make_post_process(tools: Tools, settings: Callable[[], EncodeSettings]):
     """Adapter for DownloadManager.post_process.
 
     `settings` is called when each file starts compressing, so changes in the
-    app apply to files that haven't started yet.
+    app apply to files that haven't started yet. The compressed file replaces
+    the download as `<name>.x265<ext>`, and the job's target follows it.
     """
 
     def step(job, report, cancel) -> None:
-        encode(tools, job.target, settings(), report, cancel)
+        job.target = encode(
+            tools, job.target, settings(), report, cancel, getattr(job, "run_gate", None)
+        )
 
     return step

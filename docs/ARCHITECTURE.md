@@ -53,7 +53,22 @@ Rules that keep it extensible:
 - Writes to `name.part`, renames on completion; resumes with HTTP `Range` if
   the server supports it.
 - Retries transient failures with exponential backoff (max 3).
-- Skips files that already exist with the expected size.
+- Skips files that already exist with the expected size, or whose `.x265` version exists.
+- **Add to Queue** only adds; nothing starts until **Process / Resume**. Once
+  the queue is running, newly added items start as slots free up.
+- **Pause** holds downloads (the connection is closed; they resume from the
+  `.part` file with `Range`) and suspends ffmpeg (SIGSTOP/SIGCONT, or
+  NtSuspendProcess on Windows). Items show *Paused*.
+- **Stop** ends all work. Interrupted downloads go back to *Queued* and start
+  over (the `.part` file is deleted); a file that was compressing keeps its
+  download and shows *Queued to compress*, and its encode starts over.
+- **Clear Completed** removes *Done* and *Already exists* items. With
+  compression on, an item is only *Done* after it has been compressed.
+  **Clear Download Queue** stops everything and empties the queue.
+- The queue is saved to `queue.json` in the app's data folder
+  (`~/.local/share/lowerfloor/` on Linux) whenever an item changes state, and
+  restored at startup with the same rules as Stop. The queue does not start by
+  itself after a restart.
 - Filenames from a template, default `{channel}/{date} - {title} - {first 4 performers} ({quality}).{ext}`, e.g. `Sex And Submission/2026-08-28 - Title - Iris Leon, Codey Steele (4K).mp4`. Long titles are shortened to keep names under 200 characters.
 - Queue columns: **Speed** (MB/s while downloading, where 1 MB = 1,000,000 bytes; frames per second while compressing) and **Time Remaining**. Both use the rate over the last 5 seconds (`RateMeter`). During pass 1 of a two-pass encode, the estimate assumes pass 2 takes as long as pass 1, so it can jump when pass 2 starts. Progress bars show two decimal places.
 
@@ -77,7 +92,8 @@ Settings are read when each file starts compressing. It runs through
 - One compression at a time, in the order downloads finish.
 - A file keeps its download slot until it has been compressed, so with
   "Simultaneous = 2" the next download starts when a compression finishes.
-- It writes `name.encoding.mp4`, then replaces the original only on success.
+- It writes `name.encoding.mp4`, then replaces the original with
+  `name.x265.mp4` only on success, so re-encoded files are easy to spot.
 - ffmpeg runs at lower CPU priority. It uses the system's ffmpeg, which must
   include libx265.
 

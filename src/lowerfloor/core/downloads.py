@@ -63,12 +63,17 @@ def eta(remaining: float, rate: float | None) -> float | None:
 class State(enum.Enum):
     QUEUED = "Queued"
     RUNNING = "Downloading"
+    PAUSED = "Paused"
     WAITING_ENCODE = "Waiting to compress"
     ENCODING = "Compressing"
     DONE = "Done"
     SKIPPED = "Already exists"
     FAILED = "Failed"
     CANCELLED = "Cancelled"
+
+
+FINISHED = (State.DONE, State.SKIPPED)  # what "Clear completed" removes
+ACTIVE = (State.RUNNING, State.PAUSED, State.WAITING_ENCODE, State.ENCODING)
 
 
 @dataclass
@@ -80,21 +85,37 @@ class Job:
     received: int = 0
     total: int | None = None
     error: str = ""
+    downloaded: bool = False  # the file is complete on disk; only compression is left
     encode_progress: float | None = None  # 0..1 of the current pass; None = not compressing
     encode_pass: int = 1  # current pass (two-pass encodes report 1 then 2)
     encode_passes: int = 1
     speed: float | None = None  # bytes/s while downloading
     encode_fps: float | None = None  # frames/s while compressing
     eta: float | None = None  # seconds left in the running download or compression
-    _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
+    # Set while the queue is running, cleared while it is paused. Compression
+    # steps watch it to suspend and resume their encoder.
+    run_gate: threading.Event | None = field(default=None, repr=False)
+    _paused_from: State | None = field(default=None, repr=False)
+    _abort: threading.Event = field(default_factory=threading.Event, repr=False)
+    _abort_reason: str = field(default="", repr=False)
+
+    @property
+    def status(self) -> str:
+        """Text for the queue's Status column."""
+        if self.state is State.QUEUED and self.downloaded:
+            return "Queued to compress"
+        return self.state.value + (f": {self.error}" if self.error else "")
 
     def cancel(self) -> None:
-        self._cancel.set()
+        self._abort_reason = "cancel"
+        self._abort.set()
 
 
 Listener = Callable[[Job], None]
 # Called after a successful download: (job, report, cancel_event), where
-# report(fraction_of_pass, pass_number=1, total_passes=1).
+# report(fraction_of_pass, pass_number=1, total_passes=1, fps=None). The step
+# may set job.target if it renames the file. While job.run_gate is cleared the
+# queue is paused and the step should pause its work.
 PostProcess = Callable[[Job, Callable[..., None], threading.Event], None]
 
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -129,7 +150,25 @@ def build_target(dest: Path, opt: DownloadOption, template: str = DEFAULT_TEMPLA
     return dest / rel
 
 
+class _Abort(Exception):
+    """A job was stopped or cancelled while running."""
+
+
+def x265_name(path: Path) -> Path:
+    """'Title (4K).mp4' -> 'Title (4K).x265.mp4'."""
+    if path.stem.endswith(".x265"):
+        return path
+    return path.with_name(f"{path.stem}.x265{path.suffix}")
+
+
 class DownloadManager:
+    """Download queue: add items, then start(), pause(), stop() it.
+
+    Jobs run in the order they were added, up to `max_concurrent` at a time.
+    An optional post-process step (compression) runs after each download, one
+    at a time, and a job keeps its slot until that step is done.
+    """
+
     def __init__(
         self,
         client: httpx.Client,
@@ -137,25 +176,25 @@ class DownloadManager:
         retries: int = 3,
         on_update: Listener | None = None,
         post_process: PostProcess | None = None,
+        autostart: bool = False,
     ) -> None:
         self.client = client
         self._max = max(1, max_concurrent)
         self.retries = retries
         self.on_update = on_update or (lambda job: None)
-        self._queue: deque[Job] = deque()
+        self._jobs: dict[int, Job] = {}  # in queue order
         self._active: set[int] = set()
-        self._jobs: dict[int, Job] = {}
         self._ids = count(1)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._idle = threading.Condition(self._lock)
-        # Optional step after each download (e.g. compression). Only one runs at
-        # a time, in the order downloads finished, and a job keeps its download
-        # slot until its step is done, so the next download starts only then.
+        self._running = autostart
+        self._go = threading.Event()  # set = not paused
+        self._go.set()
         self.post_process = post_process
         self._post_queue: deque[Job] = deque()
         self._post_cv = threading.Condition()
 
-    # -- public API -------------------------------------------------------
+    # -- state -------------------------------------------------------------
     @property
     def max_concurrent(self) -> int:
         return self._max
@@ -166,72 +205,206 @@ class DownloadManager:
             self._max = max(1, n)
         self._pump()
 
-    def enqueue(self, opt: DownloadOption, dest: Path, template: str = DEFAULT_TEMPLATE) -> Job:
-        job = Job(next(self._ids), opt, build_target(dest, opt, template))
-        with self._lock:
-            self._jobs[job.id] = job
-            self._queue.append(job)
-        self.on_update(job)
-        self._pump()
-        return job
+    @property
+    def running(self) -> bool:
+        """The queue has been started (it may be paused)."""
+        return self._running
 
-    def cancel(self, job_id: int) -> None:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job and job.state is State.QUEUED:
-                self._queue.remove(job)
-                job.state = State.CANCELLED
-            elif job:
-                job.cancel()
-        if job:
-            self.on_update(job)
+    @property
+    def paused(self) -> bool:
+        return self._running and not self._go.is_set()
 
     def jobs(self) -> list[Job]:
         with self._lock:
             return list(self._jobs.values())
 
-    def wait_idle(self, timeout: float | None = None) -> bool:
-        with self._idle:
-            return self._idle.wait_for(lambda: not self._queue and not self._active, timeout)
+    # -- adding and removing ----------------------------------------------
+    def enqueue(self, opt: DownloadOption, dest: Path, template: str = DEFAULT_TEMPLATE) -> Job:
+        """Add to the end of the queue. Starts only if the queue is running."""
+        return self.add(Job(next(self._ids), opt, build_target(dest, opt, template)))
 
-    # -- internals --------------------------------------------------------
+    def add(self, job: Job) -> Job:
+        with self._lock:
+            if job.id in self._jobs:
+                job.id = next(self._ids)
+            self._jobs[job.id] = job
+        self.on_update(job)
+        self._pump()
+        return job
+
+    def new_id(self) -> int:
+        return next(self._ids)
+
+    def cancel(self, job_id: int) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            if job.id in self._active:
+                job.cancel()
+                return
+            if job.state is State.QUEUED:
+                job.state = State.CANCELLED
+        self._emit(job)
+
+    def clear(self) -> None:
+        """Stop everything and empty the queue."""
+        self.stop()
+        with self._lock:
+            self._jobs.clear()
+
+    def clear_completed(self) -> list[Job]:
+        """Remove finished jobs (downloaded, and compressed if that was on)."""
+        with self._lock:
+            done = [j for j in self._jobs.values() if j.state in FINISHED]
+            for j in done:
+                del self._jobs[j.id]
+        return done
+
+    # -- controls ----------------------------------------------------------
+    def start(self) -> None:
+        """Process / Resume: start the queue, or resume it after a pause."""
+        with self._lock:
+            self._running = True
+            for job in self._jobs.values():
+                if job.state is State.PAUSED:
+                    job.state = job._paused_from or State.RUNNING
+                    job._paused_from = None
+                    self._emit(job)
+            self._go.set()
+        self._pump()
+
+    def pause(self) -> None:
+        """Pause running downloads and compression where they are."""
+        with self._lock:
+            if not self._running or not self._go.is_set():
+                return
+            self._go.clear()
+            for job in self._jobs.values():
+                if job.state in (State.RUNNING, State.ENCODING):
+                    job._paused_from, job.state = job.state, State.PAUSED
+                    job.speed = job.encode_fps = job.eta = None
+                    self._emit(job)
+
+    def stop(self) -> None:
+        """Stop all work. Interrupted jobs go back to Queued and start over
+        next time; a file that was already downloaded is only re-compressed."""
+        with self._lock:
+            self._running = False
+            for job_id in self._active:
+                job = self._jobs.get(job_id)
+                if job is not None and not job._abort.is_set():
+                    job._abort_reason = "stop"
+                    job._abort.set()
+            self._go.set()  # wake anything waiting on a pause
+        with self._post_cv:
+            self._post_cv.notify_all()
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Wait until nothing is running and nothing more will start."""
+
+        def idle() -> bool:
+            if self._active:
+                return False
+            return not (self._running and self._go.is_set() and self._next_queued())
+
+        with self._idle:
+            return self._idle.wait_for(idle, timeout)
+
+    # -- internals ---------------------------------------------------------
+    def _emit(self, job: Job) -> None:
+        if job.id in self._jobs:  # cleared jobs no longer show up
+            self.on_update(job)
+
+    def _next_queued(self) -> Job | None:
+        for job in self._jobs.values():
+            if job.state is State.QUEUED and job.id not in self._active:
+                return job
+        return None
+
     def _pump(self) -> None:
         with self._lock:
-            while self._queue and len(self._active) < self._max:
-                job = self._queue.popleft()
+            if not (self._running and self._go.is_set()):
+                return
+            while len(self._active) < self._max:
+                job = self._next_queued()
+                if job is None:
+                    break
                 self._active.add(job.id)
+                job._abort.clear()
+                job._abort_reason = ""
+                job.error = ""
+                job.run_gate = self._go
                 threading.Thread(target=self._run, args=(job,), daemon=True).start()
 
     def _run(self, job: Job) -> None:
         try:
-            self._download(job)
-            step = self.post_process
-            if job.state is State.DONE and step is not None:
-                self._post(job, step)
+            if job.downloaded and not job.target.exists():
+                job.downloaded = False  # the file has gone; fetch it again
+            if not job.downloaded:
+                self._download(job)
+            if job.state is not State.SKIPPED:
+                job.downloaded = True
+                step = self.post_process
+                if step is None:
+                    job.state = State.DONE
+                else:
+                    self._post(job, step)
+        except _Abort:
+            self._handle_abort(job)
         except Exception as e:  # noqa: BLE001 - surface any failure to the UI
-            job.state, job.error = State.FAILED, str(e)
+            if job._abort.is_set():
+                self._handle_abort(job)
+            else:
+                job.state, job.error = State.FAILED, str(e)
         finally:
-            self.on_update(job)
+            job.speed = job.encode_fps = job.eta = None
             with self._lock:
                 self._active.discard(job.id)
+                self._emit(job)
                 self._idle.notify_all()
             self._pump()
 
+    def _handle_abort(self, job: Job) -> None:
+        part = job.target.with_name(job.target.name + ".part")
+        if job._abort_reason == "cancel":
+            job.state = State.CANCELLED
+            return
+        # Stopped: back to the queue, to start over when it's processed again.
+        if not job.downloaded:
+            part.unlink(missing_ok=True)
+            job.received, job.total = 0, None
+        job.state = State.QUEUED
+        job.encode_progress = None
+        job.encode_pass = job.encode_passes = 1
+        job._paused_from = None
+
+    def _wait_while_paused(self, job: Job) -> None:
+        while not self._go.wait(0.2):
+            if job._abort.is_set():
+                raise _Abort
+        if job._abort.is_set():
+            raise _Abort
+
     def _post(self, job: Job, step: PostProcess) -> None:
-        job.state, job.encode_progress = State.WAITING_ENCODE, 0.0
-        self.on_update(job)
+        job.state, job.encode_progress = State.WAITING_ENCODE, None
+        self._emit(job)
         with self._post_cv:
             self._post_queue.append(job)
-            while self._post_queue[0] is not job:
-                if job._cancel.is_set():
-                    self._post_queue.remove(job)
-                    self._post_cv.notify_all()
-                    job.state = State.CANCELLED
-                    return
-                self._post_cv.wait(timeout=0.5)
+            try:
+                while self._post_queue[0] is not job:
+                    if job._abort.is_set():
+                        raise _Abort
+                    self._post_cv.wait(timeout=0.5)
+            except _Abort:
+                self._post_queue.remove(job)
+                self._post_cv.notify_all()
+                raise
         try:
-            job.state = State.ENCODING
-            self.on_update(job)
+            self._wait_while_paused(job)
+            job.state, job.encode_progress = State.ENCODING, 0.0
+            job.encode_pass = job.encode_passes = 1
+            self._emit(job)
             last = [0.0]
             meter = [RateMeter()]
 
@@ -242,6 +415,8 @@ class DownloadManager:
                 if new_pass:
                     meter[0] = RateMeter()
                 job.encode_progress, job.encode_pass, job.encode_passes = fraction, pass_no, passes
+                if job.state is State.PAUSED:
+                    return
                 job.encode_fps = fps
                 rate = meter[0].add(fraction)  # share of this pass per second
                 left = eta(1.0 - fraction, rate)
@@ -252,12 +427,13 @@ class DownloadManager:
                 now = time.monotonic()
                 if new_pass or now - last[0] > 0.5:
                     last[0] = now
-                    self.on_update(job)
+                    self._emit(job)
 
-            step(job, report, job._cancel)
+            step(job, report, job._abort)
+            if job._abort.is_set():
+                raise _Abort
             job.state, job.encode_progress = State.DONE, 1.0
         finally:
-            job.encode_fps = job.eta = None
             with self._post_cv:
                 self._post_queue.popleft()
                 self._post_cv.notify_all()
@@ -265,32 +441,42 @@ class DownloadManager:
     def _download(self, job: Job) -> None:
         opt = job.option
         target = job.target
+        compressed = x265_name(target)
+        if compressed.exists():
+            job.target, job.state = compressed, State.SKIPPED
+            return
         if target.exists() and (opt.size_bytes is None or target.stat().st_size == opt.size_bytes):
             job.state = State.SKIPPED
             return
         target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_name(target.name + ".part")
         job.state = State.RUNNING
-        self.on_update(job)
+        self._emit(job)
 
-        for attempt in range(self.retries + 1):
+        attempt = 0
+        while True:
+            self._wait_while_paused(job)
+            if job.state is not State.RUNNING:
+                job.state = State.RUNNING
+                self._emit(job)
             try:
-                self._stream(job, part)
-                break
+                if self._stream(job, part):
+                    break  # complete
+                continue  # paused mid-way: wait, then resume from the .part file
             except (httpx.TransportError, httpx.HTTPStatusError) as e:
+                if job._abort.is_set():
+                    raise _Abort from e
                 status = getattr(getattr(e, "response", None), "status_code", 0)
                 retryable = isinstance(e, httpx.TransportError) or status in RETRY_STATUSES
-                if attempt >= self.retries or not retryable or job._cancel.is_set():
+                if attempt >= self.retries or not retryable:
                     raise
                 time.sleep(2**attempt)
-        if job._cancel.is_set():
-            job.state = State.CANCELLED
-            return
+                attempt += 1
         part.replace(target)
         job.state = State.DONE
-        job.speed = job.eta = None
 
-    def _stream(self, job: Job, part: Path) -> None:
+    def _stream(self, job: Job, part: Path) -> bool:
+        """Download into `part`. True when complete, False if paused."""
         headers = dict(job.option.extra_headers)
         have = part.stat().st_size if part.exists() else 0
         if have:
@@ -298,7 +484,7 @@ class DownloadManager:
         with self.client.stream("GET", job.option.url, headers=headers) as r:
             if r.status_code == 416:  # already complete
                 job.received = job.total = have
-                return
+                return True
             r.raise_for_status()
             resumed = r.status_code == 206
             if not resumed:
@@ -312,8 +498,10 @@ class DownloadManager:
             try:
                 with open(part, "ab" if resumed else "wb") as f:
                     for chunk in r.iter_bytes(CHUNK):
-                        if job._cancel.is_set():
-                            return
+                        if job._abort.is_set():
+                            raise _Abort
+                        if not self._go.is_set():
+                            return False
                         f.write(chunk)
                         job.received += len(chunk)
                         now = time.monotonic()
@@ -322,9 +510,10 @@ class DownloadManager:
                             job.speed = meter.add(job.received, now)
                             if job.total:
                                 job.eta = eta(job.total - job.received, job.speed)
-                            self.on_update(job)
+                            self._emit(job)
             finally:
                 job.speed = job.eta = None
+        return True
 
 
 QUALITY_PREFS = ["Best available", "4K", "1080p", "720p", "480p"]

@@ -18,6 +18,10 @@ def test_search_check_and_download(qtbot, tmp_path):
 
     win.dl_btn.click()
     qtbot.waitUntil(lambda: win.queue.rowCount() == 2, timeout=3000)
+    assert win.queue.item(0, 1).text() == "Queued"  # added, not started
+    assert not list(tmp_path.rglob("*.mp4"))
+    assert win.process_btn.isEnabled()
+    win.process_btn.click()
     assert win.downloads.wait_idle(10)
     files = list(tmp_path.rglob("*.mp4"))
     assert len(files) == 2
@@ -93,6 +97,7 @@ def test_compress_progress_column(qtbot, tmp_path):
     win.results.setData(win.results.index(0, 0), Qt.Checked.value, Qt.CheckStateRole)
     win.dl_btn.click()
     qtbot.waitUntil(lambda: win.queue.rowCount() == 1, timeout=3000)
+    win.process_btn.click()
     assert win.downloads.wait_idle(10)
     qtbot.waitUntil(lambda: win.queue.cellWidget(0, 3).text == "100.00%", timeout=3000)
     assert win.queue.item(0, 1).text() == "Done"
@@ -235,3 +240,54 @@ def test_channel_and_tag_dropdowns(qtbot, tmp_path, monkeypatch):
     qtbot.addWidget(win2)
     assert win2.q_channel.count() == 4
     assert Choice("Studio", "studio") in win2.q_tags._choices
+
+
+def test_queue_buttons_and_saved_queue(qtbot, tmp_path):
+    from lowerfloor.core import queue_store
+    from lowerfloor.core.downloads import State
+
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    win.dest.setText(str(tmp_path))
+    assert win.dl_btn.text() == "Add to Queue"
+    assert not any(b.isEnabled() for b in (win.process_btn, win.pause_btn, win.stop_btn_q))
+    win.search_btn.click()
+    qtbot.waitUntil(lambda: win.results.rowCount() > 0, timeout=3000)
+    for row in range(3):
+        win.results.setData(win.results.index(row, 0), Qt.Checked.value, Qt.CheckStateRole)
+    win.dl_btn.click()
+    qtbot.waitUntil(lambda: win.queue.rowCount() == 3, timeout=3000)
+    assert win.process_btn.isEnabled() and not win.pause_btn.isEnabled()
+    assert queue_store.default_path().exists()  # saved as soon as items are added
+
+    win.process_btn.click()
+    assert win.pause_btn.isEnabled() and win.stop_btn_q.isEnabled()
+    assert win.downloads.wait_idle(10)
+    qtbot.waitUntil(lambda: win.clear_done_btn.isEnabled(), timeout=3000)
+
+    # Reopen: completed items come back as completed, and nothing starts.
+    win.close()
+    win2 = MainWindow(DemoClient())
+    qtbot.addWidget(win2)
+    assert win2.queue.rowCount() == 3
+    assert all(j.state is State.DONE for j in win2.downloads.jobs())
+    assert not win2.downloads.running
+
+    win2.clear_done_btn.click()
+    assert win2.queue.rowCount() == 0 and win2.downloads.jobs() == []
+    win3 = MainWindow(DemoClient())
+    qtbot.addWidget(win3)
+    assert win3.queue.rowCount() == 0  # the cleared queue was saved too
+
+
+def test_clear_queue_button(qtbot, tmp_path):
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    win.dest.setText(str(tmp_path))
+    win.search_btn.click()
+    qtbot.waitUntil(lambda: win.results.rowCount() > 0, timeout=3000)
+    win.results.setData(win.results.index(0, 0), Qt.Checked.value, Qt.CheckStateRole)
+    win.dl_btn.click()
+    qtbot.waitUntil(lambda: win.queue.rowCount() == 1, timeout=3000)
+    win.clear_all_btn.click()  # nothing in progress, so no confirmation needed
+    assert win.queue.rowCount() == 0 and not win.clear_all_btn.isEnabled()

@@ -40,7 +40,9 @@ def test_queue_holds_slot_until_compressed_and_compresses_one_at_a_time(tmp_path
         log("enc_end", job.option.video.id)
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    dm = DownloadManager(client, max_concurrent=2, post_process=fake_compress)
+    dm = DownloadManager(
+        client, max_concurrent=2, post_process=fake_compress, autostart=True
+    )
     jobs = [dm.enqueue(_opt(i), tmp_path) for i in range(6)]
     assert dm.wait_idle(10)
     assert all(j.state is State.DONE and j.encode_progress == 1.0 for j in jobs)
@@ -70,7 +72,9 @@ def test_compress_failure_marks_job_failed_and_queue_continues(tmp_path):
         raise encode.EncodeError("ffmpeg failed: test")
 
     ok = httpx.MockTransport(lambda r: httpx.Response(200, content=b"x"))
-    dm = DownloadManager(httpx.Client(transport=ok), max_concurrent=1, post_process=boom)
+    dm = DownloadManager(
+        httpx.Client(transport=ok), max_concurrent=1, post_process=boom, autostart=True
+    )
     jobs = [dm.enqueue(_opt(i), tmp_path) for i in range(2)]
     assert dm.wait_idle(5)
     assert [j.state for j in jobs] == [State.FAILED, State.FAILED]
@@ -110,8 +114,9 @@ def test_ratio_mode_keeps_size_and_fps_at_chosen_share_of_bitrate(tmp_path):
     before = _ffprobe(src)
     seen = []
     settings = encode.EncodeSettings(mode=encode.Mode.VBR_RATIO, ratio=0.6, preset="veryfast")
-    encode.encode(TOOLS, src, settings, on_progress=lambda *a: seen.append(a))
-    after = _ffprobe(src)
+    out = encode.encode(TOOLS, src, settings, on_progress=lambda *a: seen.append(a))
+    assert out == tmp_path / "clip.x265.mp4" and not src.exists()
+    after = _ffprobe(out)
     _check_kept(before, after)
     ratio = int(after["video"]["bit_rate"]) / int(before["video"]["bit_rate"])
     assert 0.35 < ratio < 0.8, ratio
@@ -129,14 +134,15 @@ def test_fixed_bitrate_two_pass_reports_both_passes(tmp_path):
         mode=encode.Mode.VBR, bitrate_kbps=500, two_pass=True, preset="veryfast",
         turbo_first_pass=True,
     )
-    encode.encode(TOOLS, src, settings, on_progress=lambda *a: seen.append(a))
-    after = _ffprobe(src)
+    out = encode.encode(TOOLS, src, settings, on_progress=lambda *a: seen.append(a))
+    assert out == tmp_path / "clip.x265.mp4" and not src.exists()
+    after = _ffprobe(out)
     _check_kept(before, after)
     assert 300_000 < int(after["video"]["bit_rate"]) < 750_000
     seen = [a[:3] for a in seen]
     assert {(p, n) for _, p, n in seen} == {(1, 2), (2, 2)}
     assert (1.0, 1, 2) in seen and seen[-1] == (1.0, 2, 2)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.mp4"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.x265.mp4"]
 
 
 @needs_ffmpeg
@@ -146,8 +152,8 @@ def test_crf_mode(tmp_path):
     before = _ffprobe(src)
     settings = encode.EncodeSettings(mode=encode.Mode.CRF, crf=30, two_pass=True)
     assert settings.passes == 1  # two-pass doesn't apply to CRF
-    encode.encode(TOOLS, src, settings)
-    _check_kept(before, _ffprobe(src))
+    out = encode.encode(TOOLS, src, settings)
+    _check_kept(before, _ffprobe(out))
 
 
 def test_commands_follow_settings(tmp_path):
@@ -206,3 +212,66 @@ def test_run_pass_reads_fps_from_ffmpeg_progress(tmp_path):
         [sys.executable, "-c", script], 10.0, lambda f, fps: seen.append((f, fps)), None, tmp_path
     )
     assert seen == [(0.1, None), (0.5, 48.25)]
+
+
+@needs_ffmpeg
+def test_pause_suspends_ffmpeg_and_resume_finishes(tmp_path):
+    src = tmp_path / "clip.mp4"
+    subprocess.run(
+        [TOOLS.ffmpeg, "-v", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=1280x720:rate=25:duration=12", "-c:v", "libx264", str(src)],
+        check=True,
+    )
+    gate = threading.Event()
+    gate.set()
+    seen = []
+    settings = encode.EncodeSettings(preset="medium")
+    out = []
+    t = threading.Thread(
+        target=lambda: out.append(
+            encode.encode(TOOLS, src, settings, lambda f, *a: seen.append(f), gate=gate)
+        )
+    )
+    t.start()
+    deadline = time.monotonic() + 20
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.05)
+    gate.clear()  # Pause
+    time.sleep(1.0)
+    held = len(seen)
+    time.sleep(1.5)
+    assert len(seen) == held and t.is_alive()  # no progress while suspended
+    gate.set()  # Resume
+    t.join(60)
+    assert out == [tmp_path / "clip.x265.mp4"] and seen[-1] == 1.0
+
+
+@needs_ffmpeg
+def test_cancel_while_paused_stops_ffmpeg(tmp_path):
+    src = tmp_path / "clip.mp4"
+    subprocess.run(
+        [TOOLS.ffmpeg, "-v", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=1280x720:rate=25:duration=12", "-c:v", "libx264", str(src)],
+        check=True,
+    )
+    gate, cancel = threading.Event(), threading.Event()
+    gate.set()
+    seen, errors = [], []
+
+    def run():
+        try:
+            encode.encode(TOOLS, src, None, lambda f, *a: seen.append(f), cancel, gate)
+        except encode.EncodeError as e:
+            errors.append(str(e))
+
+    t = threading.Thread(target=run)
+    t.start()
+    deadline = time.monotonic() + 20
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.05)
+    gate.clear()
+    time.sleep(0.5)
+    cancel.set()  # Stop while paused
+    t.join(10)
+    assert not t.is_alive() and errors == ["Cancelled"]
+    assert src.exists() and not list(tmp_path.glob("*.encoding.*"))
