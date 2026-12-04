@@ -94,8 +94,10 @@ def test_compress_progress_column(qtbot, tmp_path):
     win.dl_btn.click()
     qtbot.waitUntil(lambda: win.queue.rowCount() == 1, timeout=3000)
     assert win.downloads.wait_idle(10)
-    qtbot.waitUntil(lambda: win.queue.cellWidget(0, 3).text == "100%", timeout=3000)
+    qtbot.waitUntil(lambda: win.queue.cellWidget(0, 3).text == "100.00%", timeout=3000)
     assert win.queue.item(0, 1).text() == "Done"
+    assert win.queue.cellWidget(0, 2).text() == "100.00%"
+    assert win.queue.item(0, 4).text() == win.queue.item(0, 5).text() == ""
 
 
 def test_encoding_options_follow_type_and_compress_toggle(qtbot, monkeypatch):
@@ -152,11 +154,40 @@ def test_two_pass_bar_shows_both_passes(qtbot):
     bar.set_state(None)
     assert bar.text == "—"
     bar.set_state(0.5, 1, 2)
-    assert (bar.pass1, bar.pass2, bar.text) == (0.5, 0.0, "Pass 1/2 · 50%")
+    assert (bar.pass1, bar.pass2, bar.text) == (0.5, 0.0, "Pass 1/2 · 50.00%")
     bar.set_state(0.25, 2, 2)
-    assert (bar.pass1, bar.pass2, bar.text) == (1.0, 0.25, "Pass 2/2 · 25%")
+    assert (bar.pass1, bar.pass2, bar.text) == (1.0, 0.25, "Pass 2/2 · 25.00%")
     bar.set_state(0.4)
-    assert bar.text == "40%"
+    assert bar.text == "40.00%"
+    bar.set_state(0.12345)
+    assert bar.text == "12.35%"
+
+
+def test_queue_speed_and_time_remaining(qtbot, tmp_path):
+    from lowerfloor.core.downloads import Job, State
+    from lowerfloor.core.models import DownloadOption, Video
+    from lowerfloor.ui.encode_widgets import format_duration
+
+    assert (format_duration(None), format_duration(65), format_duration(3723)) == (
+        "", "1:05", "1:02:03"
+    )
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    opt = DownloadOption(Video("1", "T", ""), "https://x.invalid/f")
+    job = Job(1, opt, tmp_path / "t.mp4", state=State.RUNNING, received=1234, total=10_000)
+    job.speed, job.eta = 2_500_000, 125
+    win._on_job_update(job)
+    q = win.queue
+    assert q.cellWidget(0, 2).text() == "12.34%"
+    assert (q.item(0, 4).text(), q.item(0, 5).text()) == ("2.50 MB/s", "2:05")
+
+    job.state, job.received, job.speed, job.eta = State.ENCODING, 10_000, None, None
+    job.encode_progress, job.encode_fps = 0.5, None
+    win._on_job_update(job)
+    assert (q.item(0, 4).text(), q.item(0, 5).text()) == ("…", "Estimating…")
+    job.encode_fps, job.eta = 47.3, 3600
+    win._on_job_update(job)
+    assert (q.item(0, 4).text(), q.item(0, 5).text()) == ("47.3 fps", "1:00:00")
 
 
 def test_channel_and_tag_dropdowns(qtbot, tmp_path, monkeypatch):

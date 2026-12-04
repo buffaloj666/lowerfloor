@@ -32,10 +32,10 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import auth, encode, lists
-from ..core.downloads import QUALITY_PREFS, DownloadManager, Job, pick_option
+from ..core.downloads import QUALITY_PREFS, DownloadManager, Job, State, pick_option
 from ..core.models import SearchPage, SearchQuery
 from ..core.site import SiteClient
-from .encode_widgets import EncodeProgressBar, EncodingOptions
+from .encode_widgets import EncodeProgressBar, EncodingOptions, format_duration
 from .pickers import ChannelPicker, TagPicker
 from .results_model import ResultsModel
 from .workers import run_async
@@ -158,8 +158,10 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.table)
         split.addWidget(res)
 
-        self.queue = QTableWidget(0, 4)
-        self.queue.setHorizontalHeaderLabels(["Title", "Status", "Download", "Compress"])
+        self.queue = QTableWidget(0, 6)
+        self.queue.setHorizontalHeaderLabels(
+            ["Title", "Status", "Download", "Compress", "Speed", "Time Remaining"]
+        )
         self.queue.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         split.addWidget(self.queue)
         split.setSizes([500, 200])
@@ -407,19 +409,37 @@ class MainWindow(QMainWindow):
             self.queue.insertRow(row)
             self._job_rows[job.id] = row
             self.queue.setItem(row, 0, QTableWidgetItem(job.target.name))
-            self.queue.setCellWidget(row, 2, QProgressBar())
+            bar = QProgressBar()
+            bar.setRange(0, 10_000)
+            bar.setValue(0)
+            bar.setFormat("0.00%")
+            self.queue.setCellWidget(row, 2, bar)
             self.queue.setCellWidget(row, 3, EncodeProgressBar())
         status = job.state.value + (f": {job.error}" if job.error else "")
         self.queue.setItem(row, 1, QTableWidgetItem(status))
         bar: QProgressBar = self.queue.cellWidget(row, 2)
-        if job.total:
-            bar.setRange(0, 1000)
-            bar.setValue(int(1000 * job.received / job.total))
-        elif job.state.name in ("DONE", "SKIPPED", "WAITING_ENCODE", "ENCODING"):
-            bar.setRange(0, 1)
-            bar.setValue(1)
+        done = job.state in (State.DONE, State.SKIPPED, State.WAITING_ENCODE, State.ENCODING)
+        fraction = min(job.received / job.total, 1.0) if job.total else (1.0 if done else None)
+        if fraction is not None:
+            bar.setValue(int(10_000 * fraction))
+            bar.setFormat(f"{fraction:.2%}")
+        elif job.state is State.RUNNING:
+            bar.setFormat(f"{job.received / 1e6:,.1f} MB")  # size not known
         enc: EncodeProgressBar = self.queue.cellWidget(row, 3)
         enc.set_state(job.encode_progress, job.encode_pass, job.encode_passes)
+
+        speed = remaining = ""
+        if job.state is State.RUNNING:
+            speed = f"{job.speed / 1e6:.2f} MB/s" if job.speed is not None else "…"
+            remaining = format_duration(job.eta) if job.total else ""
+            remaining = remaining or ("Estimating…" if job.total else "")
+        elif job.state is State.ENCODING:
+            speed = f"{job.encode_fps:.1f} fps" if job.encode_fps else "…"
+            remaining = format_duration(job.eta) or "Estimating…"
+        for col, text in ((4, speed), (5, remaining)):
+            item = QTableWidgetItem(text)
+            item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.queue.setItem(row, col, item)
 
     # -- helpers ----------------------------------------------------------
     def _bg(self, fn, on_done, on_fail_extra=None) -> None:

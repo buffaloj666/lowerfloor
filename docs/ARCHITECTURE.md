@@ -55,6 +55,7 @@ Rules that keep it extensible:
 - Retries transient failures with exponential backoff (max 3).
 - Skips files that already exist with the expected size.
 - Filenames from a template, default `{channel}/{date} - {title} - {first 4 performers} ({quality}).{ext}`, e.g. `Sex And Submission/2026-08-28 - Title - Iris Leon, Codey Steele (4K).mp4`. Long titles are shortened to keep names under 200 characters.
+- Queue columns: **Speed** (MB/s while downloading, where 1 MB = 1,000,000 bytes; frames per second while compressing) and **Time Remaining**. Both use the rate over the last 5 seconds (`RateMeter`). During pass 1 of a two-pass encode, the estimate assumes pass 2 takes as long as pass 1, so it can jump when pass 2 starts. Progress bars show two decimal places.
 
 ## Optional compression
 

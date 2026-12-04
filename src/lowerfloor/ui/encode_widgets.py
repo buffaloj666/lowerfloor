@@ -54,8 +54,8 @@ class EncodeProgressBar(QWidget):
         if self.passes == 2:
             current = 2 if self.pass1 >= 1.0 and self.pass2 > 0 else 1
             share = self.pass2 if current == 2 else self.pass1
-            return f"Pass {current}/2 · {share:.0%}"
-        return f"{self.pass1:.0%}"
+            return f"Pass {current}/2 · {share:.2%}"
+        return f"{self.pass1:.2%}"
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         p = QPainter(self)
@@ -74,6 +74,16 @@ class EncodeProgressBar(QWidget):
         p.setPen(pal.color(QPalette.Text))
         p.drawText(r, Qt.AlignCenter, self.text)
         p.end()
+
+
+def format_duration(seconds: float | None) -> str:
+    """'4:05' or '1:02:03'."""
+    if seconds is None:
+        return ""
+    s = int(round(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
 class EncodingOptions(QGroupBox):

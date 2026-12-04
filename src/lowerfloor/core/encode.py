@@ -153,8 +153,8 @@ class EncodeSettings:
         return max(bps, 100_000)
 
 
-# on_progress(fraction_of_current_pass, pass_number, total_passes)
-Progress = Callable[[float, int, int], None]
+# on_progress(fraction_of_current_pass, pass_number, total_passes, fps or None)
+Progress = Callable[[float, int, int, float | None], None]
 
 
 def build_commands(
@@ -209,14 +209,20 @@ def _run_pass(cmd, duration, report, cancel, cwd) -> None:
         target=lambda: stderr_lines.extend(proc.stderr), daemon=True  # type: ignore[arg-type]
     )
     err_reader.start()
+    fps: float | None = None
     try:
         for line in proc.stdout:  # type: ignore[union-attr]
             if cancel is not None and cancel.is_set():
                 proc.terminate()
                 break
             key, _, value = line.strip().partition("=")
-            if key in ("out_time_us", "out_time_ms") and value.isdigit():
-                report(min(int(value) / 1_000_000 / duration, 1.0))
+            if key == "fps":  # ffmpeg's average for this pass so far; "N/A" at first
+                try:
+                    fps = float(value) or None
+                except ValueError:
+                    fps = None
+            elif key in ("out_time_us", "out_time_ms") and value.isdigit():
+                report(min(int(value) / 1_000_000 / duration, 1.0), fps)
         proc.wait()
     finally:
         if proc.poll() is None:
@@ -247,9 +253,9 @@ def encode(
         total = len(commands)
         try:
             for number, cmd in enumerate(commands, start=1):
-                def report(fraction, number=number):
+                def report(fraction, fps=None, number=number):
                     if on_progress:
-                        on_progress(fraction, number, total)
+                        on_progress(fraction, number, total, fps)
 
                 _run_pass(cmd, info.duration, report, cancel, workdir)
                 report(1.0)
