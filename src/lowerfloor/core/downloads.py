@@ -30,6 +30,36 @@ MAX_NAME = 200  # stay well under the common 255-byte filename limit
 RETRY_STATUSES = (429, 500, 502, 503, 504)
 
 
+class RateMeter:
+    """Rate of change of a growing value over the last few seconds.
+
+    Smooths out bursts (network chunks, slow scenes) without lagging behind
+    real changes the way an all-time average does.
+    """
+
+    def __init__(self, window: float = 5.0, min_span: float = 0.75) -> None:
+        self.window, self.min_span = window, min_span
+        self._samples: deque[tuple[float, float]] = deque()
+
+    def add(self, value: float, now: float | None = None) -> float | None:
+        now = time.monotonic() if now is None else now
+        self._samples.append((now, value))
+        while len(self._samples) > 2 and now - self._samples[1][0] >= self.window:
+            self._samples.popleft()
+        t0, v0 = self._samples[0]
+        span = now - t0
+        if span < self.min_span:
+            return None
+        return (value - v0) / span
+
+
+def eta(remaining: float, rate: float | None) -> float | None:
+    """Seconds left at `rate`, or None if there's no estimate yet."""
+    if not rate or rate <= 0:
+        return None
+    return max(remaining, 0.0) / rate
+
+
 class State(enum.Enum):
     QUEUED = "Queued"
     RUNNING = "Downloading"
@@ -53,6 +83,9 @@ class Job:
     encode_progress: float | None = None  # 0..1 of the current pass; None = not compressing
     encode_pass: int = 1  # current pass (two-pass encodes report 1 then 2)
     encode_passes: int = 1
+    speed: float | None = None  # bytes/s while downloading
+    encode_fps: float | None = None  # frames/s while compressing
+    eta: float | None = None  # seconds left in the running download or compression
     _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def cancel(self) -> None:
@@ -200,10 +233,22 @@ class DownloadManager:
             job.state = State.ENCODING
             self.on_update(job)
             last = [0.0]
+            meter = [RateMeter()]
 
-            def report(fraction: float, pass_no: int = 1, passes: int = 1) -> None:
+            def report(
+                fraction: float, pass_no: int = 1, passes: int = 1, fps: float | None = None
+            ) -> None:
                 new_pass = pass_no != job.encode_pass
+                if new_pass:
+                    meter[0] = RateMeter()
                 job.encode_progress, job.encode_pass, job.encode_passes = fraction, pass_no, passes
+                job.encode_fps = fps
+                rate = meter[0].add(fraction)  # share of this pass per second
+                left = eta(1.0 - fraction, rate)
+                if left is not None and pass_no < passes:
+                    # Later passes: assume each takes about as long as this one.
+                    left += (passes - pass_no) / rate
+                job.eta = left
                 now = time.monotonic()
                 if new_pass or now - last[0] > 0.5:
                     last[0] = now
@@ -212,6 +257,7 @@ class DownloadManager:
             step(job, report, job._cancel)
             job.state, job.encode_progress = State.DONE, 1.0
         finally:
+            job.encode_fps = job.eta = None
             with self._post_cv:
                 self._post_queue.popleft()
                 self._post_cv.notify_all()
@@ -242,6 +288,7 @@ class DownloadManager:
             return
         part.replace(target)
         job.state = State.DONE
+        job.speed = job.eta = None
 
     def _stream(self, job: Job, part: Path) -> None:
         headers = dict(job.option.extra_headers)
@@ -260,16 +307,24 @@ class DownloadManager:
             job.total = (int(length) + have) if length else job.option.size_bytes
             job.received = have
             last = 0.0
-            with open(part, "ab" if resumed else "wb") as f:
-                for chunk in r.iter_bytes(CHUNK):
-                    if job._cancel.is_set():
-                        return
-                    f.write(chunk)
-                    job.received += len(chunk)
-                    now = time.monotonic()
-                    if now - last > 0.25:
-                        last = now
-                        self.on_update(job)
+            meter = RateMeter()
+            meter.add(have)
+            try:
+                with open(part, "ab" if resumed else "wb") as f:
+                    for chunk in r.iter_bytes(CHUNK):
+                        if job._cancel.is_set():
+                            return
+                        f.write(chunk)
+                        job.received += len(chunk)
+                        now = time.monotonic()
+                        if now - last > 0.25:
+                            last = now
+                            job.speed = meter.add(job.received, now)
+                            if job.total:
+                                job.eta = eta(job.total - job.received, job.speed)
+                            self.on_update(job)
+            finally:
+                job.speed = job.eta = None
 
 
 QUALITY_PREFS = ["Best available", "4K", "1080p", "720p", "480p"]

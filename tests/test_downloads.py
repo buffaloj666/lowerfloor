@@ -2,6 +2,7 @@ import threading
 import time
 
 import httpx
+import pytest
 
 from lowerfloor.core.downloads import DownloadManager, State, build_target
 from lowerfloor.core.models import DownloadOption, SearchQuery, Video
@@ -100,3 +101,37 @@ def test_filename_without_performers_or_quality(tmp_path):
 def test_long_filename_is_shortened_keeping_the_end(tmp_path):
     name = build_target(tmp_path, _named(("Iris Leon",), title="x" * 300)).name
     assert len(name) <= 200 and name.endswith(" - Iris Leon (4K).mp4")
+
+
+def test_rate_meter_and_eta():
+    from lowerfloor.core.downloads import RateMeter, eta
+
+    m = RateMeter(window=5, min_span=0.75)
+    assert m.add(0, now=0.0) is None
+    assert m.add(1_000_000, now=0.5) is None  # too soon to tell
+    assert m.add(2_000_000, now=1.0) == 2_000_000
+    # Old samples drop out of the window, so the rate follows a slowdown.
+    for t in range(2, 12):
+        m.add(2_000_000 + (t - 1) * 500_000, now=float(t))
+    assert m.add(7_500_000, now=12.0) == pytest.approx(500_000)
+    assert eta(1_000_000, 500_000) == 2.0
+    assert eta(1_000_000, None) is None and eta(5, 0) is None
+
+
+def test_compress_reports_fps_and_time_remaining(tmp_path):
+    seen = []
+
+    def fake(job, report, cancel):
+        for i in range(1, 9):
+            time.sleep(0.15)
+            report(i / 16, 1, 2, fps=30.0)
+            seen.append((job.encode_fps, job.eta))
+
+    ok = httpx.MockTransport(lambda r: httpx.Response(200, content=b"x"))
+    dm = DownloadManager(httpx.Client(transport=ok), post_process=fake)
+    job = dm.enqueue(_opt(1), tmp_path)
+    assert dm.wait_idle(10)
+    fps, left = seen[-1]
+    # Halfway through pass 1 of 2 at ~1/16 per 0.15 s: ~1.2 s for this pass + ~2.4 s.
+    assert fps == 30.0 and 2.5 < left < 5.0, left
+    assert job.encode_fps is None and job.eta is None and job.state is State.DONE

@@ -115,7 +115,7 @@ def test_ratio_mode_keeps_size_and_fps_at_chosen_share_of_bitrate(tmp_path):
     _check_kept(before, after)
     ratio = int(after["video"]["bit_rate"]) / int(before["video"]["bit_rate"])
     assert 0.35 < ratio < 0.8, ratio
-    assert seen[-1] == (1.0, 1, 1)
+    assert seen[-1][:3] == (1.0, 1, 1)
     assert not list(tmp_path.glob("*.encoding.*"))
 
 
@@ -133,6 +133,7 @@ def test_fixed_bitrate_two_pass_reports_both_passes(tmp_path):
     after = _ffprobe(src)
     _check_kept(before, after)
     assert 300_000 < int(after["video"]["bit_rate"]) < 750_000
+    seen = [a[:3] for a in seen]
     assert {(p, n) for _, p, n in seen} == {(1, 2), (2, 2)}
     assert (1.0, 1, 2) in seen and seen[-1] == (1.0, 2, 2)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.mp4"]
@@ -192,3 +193,16 @@ def test_cancel_stops_encode_and_keeps_original(tmp_path):
         encode.encode(TOOLS, src, cancel=cancel)
     assert src.stat().st_size == size
     assert not list(tmp_path.glob("*.encoding.*"))
+
+
+def test_run_pass_reads_fps_from_ffmpeg_progress(tmp_path):
+    import sys
+
+    lines = ["fps=0.00", "out_time_us=N/A", "fps=0.00", "out_time_us=1000000",
+             "fps=48.25", "out_time_us=5000000", "progress=end"]
+    script = "import sys; sys.stdout.write(%r)" % ("\n".join(lines) + "\n")
+    seen = []
+    encode._run_pass(
+        [sys.executable, "-c", script], 10.0, lambda f, fps: seen.append((f, fps)), None, tmp_path
+    )
+    assert seen == [(0.1, None), (0.5, 48.25)]
