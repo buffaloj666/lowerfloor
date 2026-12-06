@@ -47,6 +47,14 @@ Rules that keep it extensible:
 3. **Downloads are generic.** The manager just streams an authenticated URL to
    disk. It knows nothing about the site.
 
+## Versions
+
+The package version comes from the latest git tag (hatch-vcs): on a tagged
+commit `v0.4` it is `0.4`; later commits get a development version such as
+`0.5.dev3+g1a2b3c4`. Release AppImages are named after the tag itself
+(`LowerFloor-<tag without v>-x86_64.AppImage`). CI checks out full history so
+the tags are available.
+
 ## Look and feel
 
 `ui/theme.py` gives the app a Material-style violet theme in light and dark

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build dist/LowerFloor-x86_64.AppImage.
+# Build dist/LowerFloor-<version>-x86_64.AppImage.
 #
 # Needs: uv, and appimagetool (downloaded automatically if not on PATH).
 # Build on the oldest Linux you want to support: the AppImage runs on distros
@@ -7,7 +7,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=$(uv run python -c "import importlib.metadata as m; print(m.version('lowerfloor'))")
+# Version in the file name: $LOWERFLOOR_VERSION if set (CI sets it from the
+# release tag, e.g. v0.3.0 -> 0.3.0), otherwise the version in pyproject.toml.
+VERSION="${LOWERFLOOR_VERSION:-}"
+VERSION="${VERSION#v}"
+if [ -z "$VERSION" ]; then
+  VERSION=$(uv run python -c "import importlib.metadata as m; print(m.version('lowerfloor'))")
+fi
+VERSION="${VERSION//[^A-Za-z0-9._+-]/-}"  # keep the file name safe
 BUILD=build/appimage
 APPDIR=$BUILD/LowerFloor.AppDir
 rm -rf "$BUILD" dist/LowerFloor-*.AppImage
