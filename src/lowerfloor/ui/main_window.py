@@ -4,8 +4,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QObject, QSettings, Qt, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -44,6 +45,7 @@ from ..core.downloads import (
 )
 from ..core.models import SearchPage, SearchQuery
 from ..core.site import SiteClient
+from . import theme
 from .encode_widgets import EncodeProgressBar, EncodingOptions, format_duration
 from .pickers import ChannelPicker, TagPicker
 from .results_model import ResultsModel
@@ -82,6 +84,12 @@ class MainWindow(QMainWindow):
         self._page: SearchPage | None = None
         self._tasks = []  # keep references to running tasks
 
+        self._theme_mode = str(self.settings.value("theme", "system"))
+        if self._theme_mode not in theme.MODES:
+            self._theme_mode = "system"
+        self._apply_theme()
+        QApplication.instance().styleHints().colorSchemeChanged.connect(self._system_theme_changed)
+
         self._build_menu()
         self._build_ui()
         self._set_status("Not signed in")
@@ -106,6 +114,35 @@ class MainWindow(QMainWindow):
         imp = QAction("Import cookies.txt…", self)
         imp.triggered.connect(self._import_cookie_file)
         m.addAction(imp)
+
+        view = self.menuBar().addMenu("&View")
+        themes = view.addMenu("Theme")
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        self.theme_actions: dict[str, QAction] = {}
+        for mode in theme.MODES:
+            act = QAction(theme.MODE_LABELS[mode], self, checkable=True)
+            act.setChecked(mode == self._theme_mode)
+            act.triggered.connect(lambda _=False, m=mode: self.set_theme(m))
+            group.addAction(act)
+            themes.addAction(act)
+            self.theme_actions[mode] = act
+
+    # -- theme --------------------------------------------------------------
+    def set_theme(self, mode: str) -> None:
+        """System / Light / Dark, saved for next time."""
+        self._theme_mode = mode
+        self.settings.setValue("theme", mode)
+        self.theme_actions[mode].setChecked(True)
+        self._apply_theme()
+
+    def _apply_theme(self) -> None:
+        self.theme_variant = theme.apply(QApplication.instance(), self._theme_mode)
+        self.update()
+
+    def _system_theme_changed(self, *_) -> None:
+        if self._theme_mode == "system":
+            self._apply_theme()
 
     def _build_ui(self) -> None:
         central = QWidget()

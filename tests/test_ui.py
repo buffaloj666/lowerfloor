@@ -342,3 +342,43 @@ def test_remove_items_from_queue(qtbot, tmp_path):
     win.queue.selectAll()
     win._queue_remove_rows([0, 1])
     assert win.downloads.jobs() == [] and win.queue.rowCount() == 0
+
+
+def test_theme_switch_and_saved_choice(qtbot):
+    from PySide6.QtWidgets import QApplication
+
+    from lowerfloor.ui import encode_widgets, theme
+
+    app = QApplication.instance()
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    # Default: follow the system.
+    assert win.theme_actions["system"].isChecked()
+    assert win.theme_variant == theme.resolve("system", app)
+
+    win.theme_actions["dark"].trigger()
+    assert win.theme_variant == "dark" and win.theme_actions["dark"].isChecked()
+    assert theme.PALETTES["dark"]["bg"] in app.styleSheet()
+    assert encode_widgets.PASS1_COLOR.name() == theme.PALETTES["dark"]["pass1"]
+
+    win.set_theme("light")
+    assert theme.PALETTES["light"]["primary"] in app.styleSheet()
+    assert "$" not in app.styleSheet()  # every colour was filled in
+
+    win2 = MainWindow(DemoClient())  # the choice is remembered
+    qtbot.addWidget(win2)
+    assert win2.theme_actions["light"].isChecked() and win2.theme_variant == "light"
+    win2.set_theme("system")
+
+
+def test_system_theme_follows_the_desktop(monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from lowerfloor.ui import theme
+
+    hints = QApplication.instance().styleHints()
+    for scheme, expected in ((Qt.ColorScheme.Dark, "dark"), (Qt.ColorScheme.Light, "light")):
+        monkeypatch.setattr(type(hints), "colorScheme", lambda self, s=scheme: s)
+        assert theme.resolve("system") == expected
+    assert theme.resolve("dark") == "dark" and theme.resolve("light") == "light"

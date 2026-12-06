@@ -47,6 +47,15 @@ Rules that keep it extensible:
 3. **Downloads are generic.** The manager just streams an authenticated URL to
    disk. It knows nothing about the site.
 
+## Look and feel
+
+`ui/theme.py` gives the app a Material-style violet theme in light and dark
+versions: one Qt stylesheet filled in from a small colour table (`PALETTES`),
+drawn with Qt's Fusion style so it looks the same on every OS. *View → Theme*
+switches between **System** (the default; follows the desktop's light/dark
+setting, live), **Light** and **Dark**, and the choice is saved. The small
+check/arrow icons are generated as SVGs in the cache folder.
+
 ## Download manager behaviour
 
 - Concurrency limit, default **2**, changeable while running.
