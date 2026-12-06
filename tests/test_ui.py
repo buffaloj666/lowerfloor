@@ -382,3 +382,18 @@ def test_system_theme_follows_the_desktop(monkeypatch):
         monkeypatch.setattr(type(hints), "colorScheme", lambda self, s=scheme: s)
         assert theme.resolve("system") == expected
     assert theme.resolve("dark") == "dark" and theme.resolve("light") == "light"
+
+
+def test_long_text_columns_are_wider(qtbot):
+    from lowerfloor.ui.results_model import COLUMNS
+
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    base = win.table.horizontalHeader().defaultSectionSize()
+    for name in ("Channel", "Performers"):
+        assert win.table.columnWidth(COLUMNS.index(name)) == round(base * 1.5)
+    assert win.table.columnWidth(COLUMNS.index("Date")) == base
+    qbase = win.queue.horizontalHeader().defaultSectionSize()
+    for c in (1, 3, 5):  # Status, Compress, Time Remaining
+        assert win.queue.columnWidth(c) == round(qbase * 1.5)
+    assert win.queue.columnWidth(2) == qbase

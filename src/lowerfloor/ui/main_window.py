@@ -48,7 +48,7 @@ from ..core.site import SiteClient
 from . import theme
 from .encode_widgets import EncodeProgressBar, EncodingOptions, format_duration
 from .pickers import ChannelPicker, TagPicker
-from .results_model import ResultsModel
+from .results_model import COLUMNS, ResultsModel
 from .workers import run_async
 
 # Safety cap for "Load all pages" (the site is asked at most once a second).
@@ -59,6 +59,16 @@ class _JobBridge(QObject):
     """Moves DownloadManager callbacks (worker threads) onto the GUI thread."""
 
     updated = Signal(object)
+
+
+WIDE = 1.5  # columns whose text is usually longer than the default width
+
+
+def _widen(view: QTableView, *columns: int) -> None:
+    """Make these columns WIDE times the default width (still resizable)."""
+    width = round(view.horizontalHeader().defaultSectionSize() * WIDE)
+    for c in columns:
+        view.setColumnWidth(c, width)
 
 
 class MainWindow(QMainWindow):
@@ -207,6 +217,7 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(QHeaderView.Interactive)
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.setColumnWidth(0, 32)
+        _widen(self.table, COLUMNS.index("Channel"), COLUMNS.index("Performers"))
         rl.addWidget(self.table)
         split.addWidget(res)
 
@@ -244,6 +255,7 @@ class MainWindow(QMainWindow):
             ["Title", "Status", "Download", "Compress", "Speed", "Time Remaining"]
         )
         self.queue.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        _widen(self.queue, 1, 3, 5)  # Status, Compress, Time Remaining
         self.queue.setSelectionBehavior(QTableWidget.SelectRows)
         self.queue.setEditTriggers(QTableWidget.NoEditTriggers)
         self.queue.setContextMenuPolicy(Qt.CustomContextMenu)
