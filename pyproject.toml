@@ -1,6 +1,6 @@
 [project]
 name = "lowerfloor"
-version = "0.1.0"
+dynamic = ["version"]  # from the latest git tag, e.g. v0.4 -> 0.4 (hatch-vcs)
 description = "Desktop download manager for subscriber member downloads"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -20,8 +20,19 @@ lowerfloor = "lowerfloor.app:main"
 dev = ["pytest>=8", "pytest-qt>=4.4", "ruff>=0.6"]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+# Without git metadata (e.g. a source zip), fall back to this.
+fallback_version = "0.0.0"
+
+[tool.uv]
+# Rebuild the package's version when the commit or tags change.
+cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]
 
 [tool.ruff]
 line-length = 100
