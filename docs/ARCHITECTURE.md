@@ -111,9 +111,11 @@ options* section sets how:
 Settings are read when each file starts compressing. It runs through
 `DownloadManager.post_process` (`core/encode.py`):
 
-- One compression at a time, in the order downloads finish.
-- A file keeps its download slot until it has been compressed, so with
-  "Simultaneous = 2" the next download starts when a compression finishes.
+- Up to "Encodes" compressions at a time (default 1, `max_encodes`), in the
+  order downloads finish.
+- A finished download keeps its download slot while it waits to be
+  compressed, and frees it when its compression starts. So downloads never
+  run more than "Simultaneous" files ahead of compression.
 - It writes `name.encoding.mp4`, then replaces the original with
   `name.x265.mp4` only on success, so re-encoded files are easy to spot.
 - ffmpeg runs at lower CPU priority. It uses the system's ffmpeg, which must

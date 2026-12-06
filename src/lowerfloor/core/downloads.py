@@ -165,8 +165,11 @@ class DownloadManager:
     """Download queue: add items, then start(), pause(), stop() it.
 
     Jobs run in the order they were added, up to `max_concurrent` at a time.
-    An optional post-process step (compression) runs after each download, one
-    at a time, and a job keeps its slot until that step is done.
+    An optional post-process step (compression) runs after each download, up
+    to `max_encodes` at a time, in the order downloads finish. A finished
+    download keeps its download slot while it waits to be compressed, so
+    downloads can't run far ahead of compression; once compression starts the
+    slot is freed for the next download.
     """
 
     def __init__(
@@ -177,13 +180,15 @@ class DownloadManager:
         on_update: Listener | None = None,
         post_process: PostProcess | None = None,
         autostart: bool = False,
+        max_encodes: int = 1,
     ) -> None:
         self.client = client
         self._max = max(1, max_concurrent)
         self.retries = retries
         self.on_update = on_update or (lambda job: None)
         self._jobs: dict[int, Job] = {}  # in queue order
-        self._active: set[int] = set()
+        self._active: set[int] = set()  # jobs with a worker thread
+        self._dl_slots: set[int] = set()  # active jobs counted against max_concurrent
         self._ids = count(1)
         self._lock = threading.RLock()
         self._idle = threading.Condition(self._lock)
@@ -193,6 +198,8 @@ class DownloadManager:
         self.post_process = post_process
         self._post_queue: deque[Job] = deque()
         self._post_cv = threading.Condition()
+        self._max_enc = max(1, max_encodes)
+        self._encoding = 0
 
     # -- state -------------------------------------------------------------
     @property
@@ -204,6 +211,16 @@ class DownloadManager:
         with self._lock:
             self._max = max(1, n)
         self._pump()
+
+    @property
+    def max_encodes(self) -> int:
+        return self._max_enc
+
+    @max_encodes.setter
+    def max_encodes(self, n: int) -> None:
+        with self._post_cv:
+            self._max_enc = max(1, n)
+            self._post_cv.notify_all()
 
     @property
     def running(self) -> bool:
@@ -340,11 +357,12 @@ class DownloadManager:
         with self._lock:
             if not (self._running and self._go.is_set()):
                 return
-            while len(self._active) < self._max:
+            while len(self._dl_slots) < self._max:
                 job = self._next_queued()
                 if job is None:
                     break
                 self._active.add(job.id)
+                self._dl_slots.add(job.id)
                 job._abort.clear()
                 job._abort_reason = ""
                 job.error = ""
@@ -375,6 +393,7 @@ class DownloadManager:
             job.speed = job.encode_fps = job.eta = None
             with self._lock:
                 self._active.discard(job.id)
+                self._dl_slots.discard(job.id)
                 self._emit(job)
                 self._idle.notify_all()
             self._pump()
@@ -408,7 +427,7 @@ class DownloadManager:
         with self._post_cv:
             self._post_queue.append(job)
             try:
-                while self._post_queue[0] is not job:
+                while self._post_queue[0] is not job or self._encoding >= self._max_enc:
                     if job._abort.is_set():
                         raise _Abort
                     self._post_cv.wait(timeout=0.5)
@@ -416,11 +435,17 @@ class DownloadManager:
                 self._post_queue.remove(job)
                 self._post_cv.notify_all()
                 raise
+            self._post_queue.popleft()
+            self._encoding += 1
+            self._post_cv.notify_all()  # the next one may fit too
         try:
             self._wait_while_paused(job)
             job.state, job.encode_progress = State.ENCODING, 0.0
             job.encode_pass = job.encode_passes = 1
             self._emit(job)
+            with self._lock:  # free the download slot for the next download
+                self._dl_slots.discard(job.id)
+            self._pump()
             last = [0.0]
             meter = [RateMeter()]
 
@@ -451,7 +476,7 @@ class DownloadManager:
             job.state, job.encode_progress = State.DONE, 1.0
         finally:
             with self._post_cv:
-                self._post_queue.popleft()
+                self._encoding -= 1
                 self._post_cv.notify_all()
 
     def _download(self, job: Job) -> None:

@@ -84,6 +84,7 @@ class MainWindow(QMainWindow):
         self.downloads = DownloadManager(
             site.http,
             max_concurrent=int(self.settings.value("max_concurrent", 2)),
+            max_encodes=int(self.settings.value("max_encodes", 1)),
             on_update=self.bridge.updated.emit,
         )
         self._job_rows: dict[int, int] = {}
@@ -274,6 +275,13 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self._pick_dest)
         self.conc = QSpinBox(minimum=1, maximum=8, value=self.downloads.max_concurrent)
         self.conc.valueChanged.connect(self._set_concurrency)
+        self.conc.setToolTip("How many files download at the same time.")
+        self.enc_conc = QSpinBox(minimum=1, maximum=8, value=self.downloads.max_encodes)
+        self.enc_conc.setToolTip(
+            "How many files are compressed at the same time. Each encode uses\n"
+            "several CPU cores, so more than 1 helps mostly on many-core machines."
+        )
+        self.enc_conc.valueChanged.connect(self._set_encodes)
         self.quality = QComboBox()
         self.quality.addItems(QUALITY_PREFS)
         self.quality.setCurrentText(self.settings.value("quality", QUALITY_PREFS[0]))
@@ -281,19 +289,22 @@ class MainWindow(QMainWindow):
         self.compress = QCheckBox("Compress files after downloading")
         self.compress.setToolTip(
             "Re-encode each finished download with x265 (see Encoding options),\n"
-            "keeping resolution, frame rate and audio. One file is compressed at a time."
+            "keeping resolution, frame rate and audio. The Encodes box sets how many\n"
+            "files are compressed at the same time."
         )
         self.compress.toggled.connect(self._set_compress)
         self.dl_btn = QPushButton("Add to Queue")
         self.dl_btn.setToolTip("Add the ticked videos to the download queue.")
         self.dl_btn.clicked.connect(self._download_selected)
         for w in (QLabel("Save to"), self.dest, browse, QLabel("Simultaneous"), self.conc,
-                  QLabel("Quality"), self.quality, self.compress, self.dl_btn):
+                  QLabel("Quality"), self.quality, self.compress, QLabel("Encodes"),
+                  self.enc_conc, self.dl_btn):
             bar.addWidget(w)
         rl.addLayout(bar)  # under the search results, above the queue controls
         self.enc_options = EncodingOptions(self.settings)
         root.addWidget(self.enc_options)
         self.enc_options.setEnabled(False)
+        self.enc_conc.setEnabled(False)
         self.compress.setChecked(self.settings.value("compress", "false") == "true")
 
         self.setCentralWidget(central)
@@ -461,6 +472,10 @@ class MainWindow(QMainWindow):
         self.downloads.max_concurrent = n
         self.settings.setValue("max_concurrent", n)
 
+    def _set_encodes(self, n: int) -> None:
+        self.downloads.max_encodes = n
+        self.settings.setValue("max_encodes", n)
+
     def _set_compress(self, on: bool) -> None:
         if on:
             if self._encode_tools is None:
@@ -476,6 +491,7 @@ class MainWindow(QMainWindow):
             self.downloads.post_process = None
         # The options only matter when compressing, so grey them out otherwise.
         self.enc_options.setEnabled(on)
+        self.enc_conc.setEnabled(on)
         self.settings.setValue("compress", "true" if on else "false")
 
     def _download_selected(self) -> None:

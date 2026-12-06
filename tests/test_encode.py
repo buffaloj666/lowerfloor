@@ -19,9 +19,9 @@ def _opt(i):
     return DownloadOption(Video(str(i), f"Video {i}", "", channel="Chan"), f"https://x.invalid/{i}")
 
 
-def test_queue_holds_slot_until_compressed_and_compresses_one_at_a_time(tmp_path):
+def _run_pipeline(tmp_path, max_encodes):
+    events = []
     lock = threading.Lock()
-    events = []  # (time, kind, job id)
 
     def log(kind, jid):
         with lock:
@@ -30,41 +30,53 @@ def test_queue_holds_slot_until_compressed_and_compresses_one_at_a_time(tmp_path
     def handler(request):
         log("dl_start", request.url.path.strip("/"))
         time.sleep(0.03)
+        log("dl_end", request.url.path.strip("/"))
         return httpx.Response(200, content=b"x")
 
     def fake_compress(job, report, cancel):
         log("enc_start", job.option.video.id)
         for i in range(3):
-            time.sleep(0.03)
+            time.sleep(0.05)
             report((i + 1) / 3)
         log("enc_end", job.option.video.id)
 
+    def on_update(job):
+        if job.state is State.ENCODING and job.encode_progress == 0.0:
+            log("encoding", job.option.video.id)
+
     client = httpx.Client(transport=httpx.MockTransport(handler))
     dm = DownloadManager(
-        client, max_concurrent=2, post_process=fake_compress, autostart=True
+        client, max_concurrent=2, post_process=fake_compress, autostart=True,
+        max_encodes=max_encodes, on_update=on_update,
     )
     jobs = [dm.enqueue(_opt(i), tmp_path) for i in range(6)]
     assert dm.wait_idle(10)
     assert all(j.state is State.DONE and j.encode_progress == 1.0 for j in jobs)
+    return sorted(events)
 
-    # Never more than one compression at a time.
-    running = peak = 0
-    for _, kind, _ in sorted(events):
-        running += {"enc_start": 1, "enc_end": -1}.get(kind, 0)
-        peak = max(peak, running)
-    assert peak == 1
 
-    # Never more than 2 files "in flight" (downloading, waiting or compressing).
-    in_flight = peak = 0
-    for _, kind, _ in sorted(events):
-        in_flight += {"dl_start": 1, "enc_end": -1}.get(kind, 0)
-        peak = max(peak, in_flight)
-    assert peak == 2
+def _peak(events, deltas):
+    now = peak = 0
+    for _, kind, _ in events:
+        now += deltas.get(kind, 0)
+        peak = max(peak, now)
+    return peak
 
-    # Download 3 starts only after compression of an earlier file finished.
+
+@pytest.mark.parametrize("max_encodes", [1, 2, 3])
+def test_compresses_up_to_max_encodes_at_a_time(tmp_path, max_encodes):
+    events = _run_pipeline(tmp_path, max_encodes)
+    assert _peak(events, {"enc_start": 1, "enc_end": -1}) == max_encodes
+
+
+def test_waiting_downloads_hold_their_slot_until_compression_starts(tmp_path):
+    events = _run_pipeline(tmp_path, 1)
+    # Downloading or waiting to be compressed: never more than 2 (max_concurrent).
+    assert _peak(events, {"dl_start": 1, "encoding": -1}) == 2
+    # So the third download waits until a compression has started.
     t = {(k, j): ts for ts, k, j in events}
-    first_enc_end = min(ts for ts, k, _ in events if k == "enc_end")
-    assert t[("dl_start", "2")] >= first_enc_end
+    first_enc = min(ts for ts, k, _ in events if k == "encoding")
+    assert t[("dl_start", "2")] >= first_enc
 
 
 def test_compress_failure_marks_job_failed_and_queue_continues(tmp_path):

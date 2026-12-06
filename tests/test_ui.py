@@ -397,3 +397,15 @@ def test_long_text_columns_are_wider(qtbot):
     for c in (1, 3, 5):  # Status, Compress, Time Remaining
         assert win.queue.columnWidth(c) == round(qbase * 1.5)
     assert win.queue.columnWidth(2) == qbase
+
+
+def test_encodes_box_sets_and_remembers_simultaneous_encodes(qtbot):
+    win = MainWindow(DemoClient())
+    qtbot.addWidget(win)
+    assert win.enc_conc.value() == 1 and win.downloads.max_encodes == 1
+    assert not win.enc_conc.isEnabled()  # only matters when compressing
+    win.enc_conc.setValue(3)
+    assert win.downloads.max_encodes == 3
+    again = MainWindow(DemoClient())
+    qtbot.addWidget(again)
+    assert again.enc_conc.value() == 3
