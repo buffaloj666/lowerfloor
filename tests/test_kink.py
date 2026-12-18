@@ -36,6 +36,22 @@ def test_parse_listing_cards_and_pages():
     assert page.total_pages == 8
 
 
+def test_parse_listing_tailwind_layout_from_december_2026():
+    # Saved by the app on 2026-12-18 (cards trimmed to 3); the site dropped the
+    # old Bootstrap class names, so cards are found by data-testid.
+    page = parse_listing((FIX / "listing_2026_12.html").read_text())
+    assert [v.id for v in page.videos] == ["108615", "108512", page.videos[2].id]
+    v = page.videos[0]
+    assert v.title == "Rebel Without a Cause"
+    assert v.channel == "Sex And Submission"
+    assert v.released == date(2026, 12, 4)
+    assert v.performers == ("Rebel Rhyder", "Xander Corvus")
+    assert v.url == "https://www.kink.com/shoot/108615"
+    assert v.thumbnail_url and "/shoots/108615/" in v.thumbnail_url
+    assert page.total_pages == 38 and page.has_more
+    assert all(x.title and x.channel and x.released for x in page.videos)
+
+
 def test_parse_shoot_metadata_and_downloads():
     video, opts = parse_shoot(SHOOT, "108512")
     assert video.title == "I Want More…Anal"
@@ -226,3 +242,18 @@ def test_date_range_stops_once_past_start_date():
 
     page = c.search(SearchQuery(date_from=dates[0] - timedelta(days=1), page=2))
     assert page.has_more
+
+
+def test_channel_and_tag_lists_accept_tailwind_favorite_buttons():
+    from lowerfloor.sites.kink import parse_channels, parse_tags
+
+    html = (
+        '<div><button type="button" data-id="sexandsubmission" data-type="channel"'
+        ' data-title="Sex And Submission"></button></div>'
+        '<div><button type="button" data-id="rope-bondage" data-type="tag"'
+        ' data-title="Rope Bondage"></button></div>'
+    )
+    assert [(c.label, c.value) for c in parse_channels(html)] == [
+        ("Sex And Submission", "sexandsubmission")
+    ]
+    assert [(c.label, c.value) for c in parse_tags(html)] == [("Rope Bondage", "rope-bondage")]
