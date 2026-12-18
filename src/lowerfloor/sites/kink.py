@@ -59,25 +59,49 @@ def _parse_date(s: str) -> date | None:
     return None
 
 
+# Shoot cards: the older Bootstrap layout, and the Tailwind layout the site
+# switched to in December 2026 (marked only by a data-testid).
+_CARDS = 'div.shoot-thumbnail, [data-testid$="shoot-thumbnail"]'
+_PAGE_LINKS = '.pagination [data-page], [aria-label="pagination"] [data-page]'
+
+
+def _card_title(card: LexborNode) -> str:
+    for sel in (".card-body-title a", 'a[href^="/shoot/"][title]'):
+        a = card.css_first(sel)
+        if a is not None and (a.attributes.get("title") or _text(a)):
+            return a.attributes.get("title") or _text(a)
+    fav = card.css_first('[data-type="shoot"][data-title]')
+    return (fav.attributes.get("data-title") or "") if fav else ""
+
+
+def _card_thumbnail(card: LexborNode) -> str | None:
+    img = card.css_first("img[data-src]")
+    if img is not None:
+        return img.attributes.get("data-src")
+    for img in card.css("img[src]"):
+        src = img.attributes.get("src") or ""
+        if "/shoots/" in src:
+            return src
+    return None
+
+
 def parse_listing(page_html: str, page: int = 1) -> SearchPage:
     """Parse shoot cards and the paginator from a listing page."""
     tree = LexborHTMLParser(page_html)
     videos: list[Video] = []
     seen: set[str] = set()
-    for card in tree.css("div.shoot-thumbnail"):
+    for card in tree.css(_CARDS):
         link = card.css_first('a[href^="/shoot/"]')
         m = _SHOOT_ID.search(link.attributes.get("href", "")) if link else None
         if not m or m.group(1) in seen:
             continue
         sid = m.group(1)
         seen.add(sid)
-        title_a = card.css_first(".card-body-title a")
-        title = (title_a.attributes.get("title") if title_a else None) or _text(title_a)
-        chan = card.css_first("a.channel-tag")
+        title = _card_title(card)
+        chan = card.css_first("a.channel-tag") or card.css_first('a[href^="/channel/"]')
         released = None
-        for span in card.css(".shoot-thumbnail-footer span"):
+        for span in card.css("span"):  # the one whose whole text is a date
             released = _parse_date(_text(span)) or released
-        img = card.css_first("img[data-src]")
         videos.append(
             Video(
                 id=sid,
@@ -86,12 +110,12 @@ def parse_listing(page_html: str, page: int = 1) -> SearchPage:
                 channel=_text(chan),
                 released=released,
                 performers=tuple(_text(a) for a in card.css('a[href^="/model/"]')),
-                thumbnail_url=img.attributes.get("data-src") if img else None,
+                thumbnail_url=_card_thumbnail(card),
             )
         )
     pages = [
         int(a.attributes["data-page"])
-        for a in tree.css(".pagination a[data-page]")
+        for a in tree.css(_PAGE_LINKS)
         if (a.attributes.get("data-page") or "").isdigit()
     ]
     ids = tuple(v.id for v in videos)
@@ -106,7 +130,9 @@ def _favorites(page_html: str, kind: str) -> list[tuple[LexborNode, str]]:
     """Cards on the index pages each carry a favorite button with the site's ID."""
     tree = LexborHTMLParser(page_html)
     out, seen = [], set()
-    for fav in tree.css(f'.favorite-button[data-type="{kind}"][data-id]'):
+    # Old layout: .favorite-button; Tailwind layout (Dec 2026): a plain button.
+    sel = f'.favorite-button[data-type="{kind}"][data-id], button[data-type="{kind}"][data-id]'
+    for fav in tree.css(sel):
         value = (fav.attributes.get("data-id") or "").strip()
         if value and value not in seen:
             seen.add(value)
@@ -122,7 +148,7 @@ def parse_channels(page_html: str) -> list[Choice]:
         while card is not None and "channel-thumbnail" not in (card.attributes.get("class") or ""):
             card = card.parent
         name = _text(card.css_first("a.h5")) if card else ""
-        out.append(Choice(name or value, value))
+        out.append(Choice(name or fav.attributes.get("data-title") or value, value))
     return sorted(out, key=lambda c: c.label.lower())
 
 
@@ -132,7 +158,7 @@ def parse_tags(page_html: str) -> list[Choice]:
     for fav, value in _favorites(page_html, "tag"):
         card = fav.parent
         name = _text(card.css_first(".category-name")) if card else ""
-        out.append(Choice(name or value, value))
+        out.append(Choice(name or fav.attributes.get("data-title") or value, value))
     return sorted(out, key=lambda c: c.label.lower())
 
 
