@@ -29,6 +29,10 @@ source = "vcs"
 [tool.hatch.version.raw-options]
 # Without git metadata (e.g. a source zip), fall back to this.
 fallback_version = "0.0.0"
+# Only tags like v0.10 or v0.2-alpha count, so a mistyped tag (e.g. "v.08")
+# can't break the build: git describe skips it and the regex rejects it.
+tag_regex = '^v(?P<version>\d+(?:\.\d+)*(?:-?[A-Za-z]+\d*)?)$'
+git_describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "v[0-9]*"]
 
 [tool.uv]
 # Rebuild the package's version when the commit or tags change.
