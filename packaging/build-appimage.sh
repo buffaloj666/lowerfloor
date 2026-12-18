@@ -26,6 +26,7 @@ uv run --with pyinstaller pyinstaller --noconfirm --clean --windowed \
     --name lowerfloor \
     --distpath "$BUILD/dist" --workpath "$BUILD/work" --specpath "$BUILD" \
     --collect-submodules lowerfloor \
+    --collect-data lowerfloor \
     --collect-submodules keyring.backends \
     packaging/entry.py
 

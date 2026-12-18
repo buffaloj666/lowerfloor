@@ -409,3 +409,11 @@ def test_encodes_box_sets_and_remembers_simultaneous_encodes(qtbot):
     again = MainWindow(DemoClient())
     qtbot.addWidget(again)
     assert again.enc_conc.value() == 3
+
+
+def test_app_icon_loads(qtbot):
+    from lowerfloor.app import app_icon
+
+    icon = app_icon()
+    assert not icon.isNull()
+    assert not icon.pixmap(64, 64).isNull()
